@@ -1,0 +1,11 @@
+moviepy==1.0.3
+edge-tts>=6.1.12
+Pillow>=10.0.0
+numpy>=1.24.0
+scipy>=1.10.0
+imageio-ffmpeg>=0.4.9
+google-genai>=1.0.0
+google-api-python-client
+google-auth-oauthlib
+pydantic
+requests

@@ -1,0 +1,4 @@
+on:
+  schedule:
+    - cron: '30 18 * * *'  # Todos los días a las 19:30 (hora peninsular invierno)
+  workflow_dispatch:

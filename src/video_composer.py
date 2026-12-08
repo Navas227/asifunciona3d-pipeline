@@ -1,0 +1,314 @@
+import math
+import os
+import tempfile
+from typing import Optional
+
+from PIL import Image, ImageOps
+
+# MoviePy 1.0.3 compatibility shim for Pillow >= 10.0.0
+if not hasattr(Image, "ANTIALIAS"):
+    Image.ANTIALIAS = Image.Resampling.LANCZOS
+
+from moviepy.editor import (
+    AudioFileClip,
+    CompositeAudioClip,
+    VideoClip,
+    concatenate_videoclips,
+)
+import numpy as np
+
+from src.audio_engine import (
+    SAMPLE_RATE,
+    save_wav,
+    synth_ambient_drone,
+    synth_clack,
+    synth_hiss,
+    synth_whoosh,
+    synthesize_narration,
+)
+from src.hud_renderer import (
+    HEIGHT,
+    SUBTITLE_STRIP_TOP,
+    WIDTH,
+    build_static_hud_overlay,
+    group_word_chunks,
+    render_subtitle_strip,
+)
+
+FPS = 30
+LOOP_CROSSFADE_S = 0.50
+LOOP_MARGIN_S = 0.30
+
+
+def _resolve_image_path(
+    image_ref: str,
+    image_paths: Optional[dict[str, str]],
+    base_dir: Optional[str],
+) -> str:
+    """Resolve scene['image'] either via generated map ('img1'..'img3') or local path."""
+    if image_paths and image_ref in image_paths:
+        resolved = image_paths[image_ref]
+    elif os.path.isabs(image_ref):
+        resolved = image_ref
+    elif base_dir:
+        resolved = os.path.join(base_dir, image_ref)
+    else:
+        resolved = image_ref
+
+    if not os.path.exists(resolved):
+        raise FileNotFoundError(f"No se encontró la imagen de escena: '{resolved}' (ref='{image_ref}')")
+    return resolved
+
+
+def _load_vertical_rgb(path: str) -> Image.Image:
+    """Load an image and normalize it to 1080x1920 RGB."""
+    with Image.open(path) as img:
+        rgb = img.convert("RGB")
+        if rgb.size != (WIDTH, HEIGHT):
+            rgb = ImageOps.fit(rgb, (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS)
+        return rgb.copy()
+
+
+def _zoom_and_shake(
+    img: Image.Image,
+    zoom: float,
+    dx: float = 0.0,
+    dy: float = 0.0,
+) -> Image.Image:
+    """Apply smooth sub-pixel zoom and shake using Pillow EXTENT transform."""
+    z = max(float(zoom), 0.5)
+    crop_w = WIDTH / z
+    crop_h = HEIGHT / z
+    cx = WIDTH * 0.5 + dx
+    cy = HEIGHT * 0.5 + dy
+    extent = (
+        cx - crop_w * 0.5,
+        cy - crop_h * 0.5,
+        cx + crop_w * 0.5,
+        cy + crop_h * 0.5,
+    )
+    return img.transform(
+        (WIDTH, HEIGHT),
+        Image.Transform.EXTENT,
+        data=extent,
+        resample=Image.Resampling.BICUBIC,
+    )
+
+
+def _overlay_with_alpha(base_rgba: Image.Image, overlay_rgba: Image.Image, opacity: float) -> None:
+    """Alpha-composite overlay onto base_rgba scaled by opacity in [0, 1]."""
+    if opacity <= 0.0:
+        return
+    if opacity >= 0.999:
+        base_rgba.alpha_composite(overlay_rgba)
+        return
+    faded = overlay_rgba.copy()
+    alpha_band = faded.getchannel("A").point(lambda a: int(a * opacity))
+    faded.putalpha(alpha_band)
+    base_rgba.alpha_composite(faded)
+
+
+def _mix_sfx_into_bed(bed: np.ndarray, sfx: np.ndarray, start_s: float, gain: float = 1.0) -> None:
+    """Add stereo SFX array into the master stereo bed in-place at start_s."""
+    start_idx = max(0, int(round(start_s * SAMPLE_RATE)))
+    if start_idx >= len(bed):
+        return
+    available = min(len(sfx), len(bed) - start_idx)
+    if available <= 0:
+        return
+    bed[start_idx : start_idx + available] += sfx[:available] * gain
+
+
+def _fallback_timings_from_subtitle(subtitle: str, duration: float) -> list[dict]:
+    """Generate uniform word timings from subtitle text when narration is absent."""
+    words = [w for w in subtitle.strip().split() if w]
+    if not words or duration <= 0:
+        return []
+    usable = max(duration - LOOP_MARGIN_S, duration * 0.8)
+    step = usable / len(words)
+    return [
+        {"word": w, "start": i * step, "end": (i + 1) * step}
+        for i, w in enumerate(words)
+    ]
+
+
+def compose_short(
+    plan: dict,
+    output_path: str,
+    image_paths: Optional[dict[str, str]] = None,
+    base_dir: Optional[str] = None,
+) -> str:
+    """
+    Assemble a 1080x1920 30fps vertical Short MP4 using MoviePy 1.0.3,
+    with edge-tts narration, procedural SFX/drone, HUD overlays, dynamic subtitles,
+    smooth zooms, screen shake, and a 0.5s loop crossfade with 0.30s margin.
+    """
+    scenes = plan.get("scenes") or []
+    if not scenes:
+        raise ValueError("El plan no contiene escenas ('scenes').")
+
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+
+    loaded_images: list[Image.Image] = []
+    for scene in scenes:
+        img_path = _resolve_image_path(scene["image"], image_paths=image_paths, base_dir=base_dir)
+        loaded_images.append(_load_vertical_rgb(img_path))
+
+    first_image = loaded_images[0]
+    first_zoom_start = float(scenes[0].get("zoom_start", 1.0))
+    first_loop_target = _zoom_and_shake(first_image, first_zoom_start)
+
+    scene_clips: list[VideoClip] = []
+    narration_clips: list[AudioFileClip] = []
+    sfx_events: list[tuple[str, float, float]] = []
+
+    with tempfile.TemporaryDirectory(prefix="temp_render_") as tmp_dir:
+        current_time = 0.0
+
+        for idx, (scene, base_img) in enumerate(zip(scenes, loaded_images)):
+            is_last = idx == len(scenes) - 1
+            narration_text = (scene.get("narration") or "").strip()
+            subtitle_text = (scene.get("subtitle") or "").strip()
+
+            mp3_path: Optional[str] = None
+            word_timings: list[dict] = []
+            tts_dur = float(scene.get("duration", 3.0))
+
+            if narration_text:
+                mp3_file = os.path.join(tmp_dir, f"narration_{idx}.mp3")
+                mp3_path, word_timings, tts_dur = synthesize_narration(narration_text, mp3_file)
+            elif subtitle_text:
+                word_timings = _fallback_timings_from_subtitle(subtitle_text, tts_dur)
+
+            do_loop_crossfade = bool(scene.get("loop_crossfade", False)) or is_last
+            min_dur = (LOOP_CROSSFADE_S + LOOP_MARGIN_S) if do_loop_crossfade else 1.2
+            scene_dur = max(tts_dur + LOOP_MARGIN_S, min_dur)
+
+            if mp3_path:
+                n_clip = AudioFileClip(mp3_path).set_start(current_time)
+                narration_clips.append(n_clip)
+
+            # Schedule procedural SFX cues
+            if idx > 0:
+                sfx_events.append(("whoosh", max(0.0, current_time - 0.16), 0.55))
+            shake_amp = int(scene.get("shake_amp", 0) or 0)
+            shake_dur = float(scene.get("shake_dur", 0.0) or 0.0)
+            if shake_amp > 0:
+                sfx_events.append(("clack", current_time + 0.02, 0.72))
+            else:
+                sfx_events.append(("clack", current_time + 0.04, 0.35))
+            if idx % 2 == 1:
+                sfx_events.append(("hiss", current_time + 0.22, 0.32))
+
+            static_hud = build_static_hud_overlay(
+                title=scene.get("title", ""),
+                badge=scene.get("badge", ""),
+                scene_index=idx,
+            )
+            subtitle_chunks = group_word_chunks(word_timings)
+
+            zoom_start = float(scene.get("zoom_start", 1.0))
+            zoom_end = float(scene.get("zoom_end", 1.1))
+
+            def make_scene_frame_fn(
+                bg_img: Image.Image = base_img,
+                dur: float = scene_dur,
+                z0: float = zoom_start,
+                z1: float = zoom_end,
+                s_amp: int = shake_amp,
+                s_dur: float = shake_dur,
+                hud_overlay: Image.Image = static_hud,
+                chunks: list[list[dict]] = subtitle_chunks,
+                loop_xfade: bool = do_loop_crossfade,
+            ):
+                def make_frame(t: float) -> np.ndarray:
+                    progress = min(max(t / max(dur, 1e-6), 0.0), 1.0)
+                    zoom = z0 + (z1 - z0) * progress
+
+                    dx = 0.0
+                    dy = 0.0
+                    if s_amp > 0 and s_dur > 0.0 and t < s_dur:
+                        decay = 1.0 - (t / s_dur)
+                        dx = s_amp * decay * math.sin(t * 47.0)
+                        dy = s_amp * decay * math.cos(t * 59.0)
+
+                    frame_rgb = _zoom_and_shake(bg_img, zoom, dx=dx, dy=dy)
+
+                    hud_opacity = 1.0
+                    if loop_xfade and dur > LOOP_CROSSFADE_S:
+                        xfade_start = dur - LOOP_CROSSFADE_S
+                        if t >= xfade_start:
+                            alpha = min(max((t - xfade_start) / LOOP_CROSSFADE_S, 0.0), 1.0)
+                            frame_rgb = Image.blend(frame_rgb, first_loop_target, alpha)
+                            hud_opacity = 1.0 - alpha
+
+                    frame_rgba = frame_rgb.convert("RGBA")
+                    _overlay_with_alpha(frame_rgba, hud_overlay, hud_opacity)
+
+                    sub_strip = render_subtitle_strip(chunks, t)
+                    if sub_strip is not None:
+                        if hud_opacity < 0.999:
+                            temp_sub = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+                            temp_sub.alpha_composite(sub_strip, dest=(0, SUBTITLE_STRIP_TOP))
+                            _overlay_with_alpha(frame_rgba, temp_sub, hud_opacity)
+                        else:
+                            frame_rgba.alpha_composite(sub_strip, dest=(0, SUBTITLE_STRIP_TOP))
+
+                    return np.asarray(frame_rgba.convert("RGB"), dtype=np.uint8)
+
+                return make_frame
+
+            v_clip = VideoClip(make_scene_frame_fn(), duration=scene_dur).set_fps(FPS)
+            scene_clips.append(v_clip)
+            current_time += scene_dur
+
+        total_duration = current_time
+
+        # Synthesize continuous ambient drone + procedural SFX bed
+        audio_bed = synth_ambient_drone(total_duration, sr=SAMPLE_RATE) * 0.45
+        clack_wave = synth_clack(sr=SAMPLE_RATE)
+        whoosh_wave = synth_whoosh(sr=SAMPLE_RATE)
+        hiss_wave = synth_hiss(sr=SAMPLE_RATE)
+        sfx_lookup = {
+            "clack": clack_wave,
+            "whoosh": whoosh_wave,
+            "hiss": hiss_wave,
+        }
+        for sfx_kind, start_s, gain in sfx_events:
+            _mix_sfx_into_bed(audio_bed, sfx_lookup[sfx_kind], start_s, gain=gain)
+
+        # Soft limiter before WAV export
+        audio_bed = np.tanh(audio_bed)
+        bed_wav_path = save_wav(audio_bed, os.path.join(tmp_dir, "sfx_drone_bed.wav"), sr=SAMPLE_RATE)
+        bed_clip = AudioFileClip(bed_wav_path)
+
+        final_video = None
+        final_audio = None
+        try:
+            final_video = concatenate_videoclips(scene_clips, method="chain")
+            final_audio = CompositeAudioClip([bed_clip, *narration_clips]).set_duration(total_duration)
+            final_video = final_video.set_audio(final_audio)
+
+            final_video.write_videofile(
+                output_path,
+                fps=FPS,
+                codec="libx264",
+                audio_codec="aac",
+                preset="medium",
+                threads=4,
+                audio_fps=SAMPLE_RATE,
+                temp_audiofile=os.path.join(tmp_dir, "temp_audio.m4a"),
+                remove_temp=True,
+            )
+        finally:
+            if final_video is not None:
+                final_video.close()
+            if final_audio is not None:
+                final_audio.close()
+            bed_clip.close()
+            for nc in narration_clips:
+                nc.close()
+            for sc in scene_clips:
+                sc.close()
+
+    return output_path
