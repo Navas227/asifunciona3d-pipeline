@@ -16,8 +16,8 @@ WHITE = (255, 255, 255, 255)
 BLACK = (0, 0, 0, 255)
 
 TITLE_Y = 175
-SUBTITLE_Y = 1420
-SUBTITLE_STRIP_TOP = 1270
+SUBTITLE_Y = 1430
+SUBTITLE_STRIP_TOP = 1280
 SUBTITLE_STRIP_HEIGHT = 300
 
 FONT_CANDIDATES = (
@@ -28,6 +28,18 @@ FONT_CANDIDATES = (
     "C:/Windows/Fonts/arialbd.ttf",
     "C:/Windows/Fonts/seguisb.ttf",
 )
+
+
+def ease_out_cubic(x: float) -> float:
+    x = min(max(x, 0.0), 1.0)
+    return 1.0 - pow(1.0 - x, 3)
+
+
+def ease_out_back(x: float) -> float:
+    x = min(max(x, 0.0), 1.0)
+    c1 = 1.70158
+    c3 = c1 + 1.0
+    return 1.0 + c3 * pow(x - 1.0, 3) + c1 * pow(x - 1.0, 2)
 
 
 def resolve_accent_color(accent: str) -> tuple[int, int, int, int]:
@@ -112,17 +124,17 @@ def _fit_wrapped_text(
     return font, lines
 
 
-def draw_top_title(
-    overlay: Image.Image,
-    title: str,
-    accent_color: tuple[int, int, int, int] = NEON_CYAN,
-) -> None:
-    """Draw the bold top title with colored glow and heavy black outline (video_1 style)."""
+@lru_cache(maxsize=32)
+def build_title_sprite(title: str, accent: str = "cyan") -> Optional[Image.Image]:
+    """Pre-render crisp title sprite once per scene so per-frame slide/fade is instantaneous."""
     if not title or not title.strip():
-        return
+        return None
 
-    draw = ImageDraw.Draw(overlay)
+    accent_color = resolve_accent_color(accent)
+    sprite = Image.new("RGBA", (WIDTH, 320), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(sprite)
     stroke_w = 10
+
     font, lines = _fit_wrapped_text(
         draw,
         title.strip().upper(),
@@ -133,21 +145,21 @@ def draw_top_title(
         stroke_width=stroke_w,
     )
     if not lines:
-        return
+        return None
 
     line_metrics = [_measure_text(draw, ln, font, stroke_width=stroke_w) for ln in lines]
     line_spacing = 10
     total_h = sum(m[3] for m in line_metrics) + line_spacing * (len(lines) - 1)
-    y_cursor = TITLE_Y - total_h // 2
+    y_cursor = 160 - total_h // 2
 
     for line, (bx, by, bw, bh) in zip(lines, line_metrics):
         x = (WIDTH - bw) // 2 - bx
         y = y_cursor - by
         draw.text(
-            (x, y + 3),
+            (x, y + 4),
             line,
             font=font,
-            fill=(accent_color[0], accent_color[1], accent_color[2], 140),
+            fill=(accent_color[0], accent_color[1], accent_color[2], 145),
             stroke_width=stroke_w + 4,
             stroke_fill=(accent_color[0], accent_color[1], accent_color[2], 95),
         )
@@ -161,71 +173,103 @@ def draw_top_title(
         )
         y_cursor += bh + line_spacing
 
+    return sprite
 
-def draw_left_hud_card(
-    overlay: Image.Image,
-    kicker: str,
-    badge: str,
-    accent_color: tuple[int, int, int, int] = NEON_CYAN,
-) -> None:
-    """Draw the sleek top-left dual-line HUD card (kicker + main badge) from video_1.mp4."""
+
+@lru_cache(maxsize=32)
+def build_card_sprite(kicker: str, badge: str, accent: str = "cyan") -> Optional[Image.Image]:
+    """Pre-render the left HUD card sprite with neon glow for smooth slide-in animation."""
     badge_clean = (badge or "").strip().upper()
     kicker_clean = (kicker or "").strip().upper()
     if not badge_clean and not kicker_clean:
-        return
+        return None
 
-    draw = ImageDraw.Draw(overlay)
+    accent_color = resolve_accent_color(accent)
+    dummy = Image.new("RGBA", (10, 10))
+    m_draw = ImageDraw.Draw(dummy)
     k_font = get_font(22)
     b_font = get_font(30)
 
-    kw = _measure_text(draw, kicker_clean, k_font)[2] if kicker_clean else 0
-    bw = _measure_text(draw, badge_clean, b_font)[2] if badge_clean else 0
+    kw = _measure_text(m_draw, kicker_clean, k_font)[2] if kicker_clean else 0
+    bw = _measure_text(m_draw, badge_clean, b_font)[2] if badge_clean else 0
 
-    pad_x = 22
+    pad_x = 24
     pad_y = 14
-    card_w = max(260, min(560, max(kw, bw) + pad_x * 2))
-    card_h = 88 if (kicker_clean and badge_clean) else 60
-    card_x = 46
-    card_y = 265
+    card_w = max(270, min(580, max(kw, bw) + pad_x * 2 + 18))
+    card_h = 90 if (kicker_clean and badge_clean) else 62
 
-    # Soft outer glow
-    glow = Image.new("RGBA", overlay.size, (0, 0, 0, 0))
+    margin = 16
+    sprite = Image.new("RGBA", (card_w + margin * 2, card_h + margin * 2), (0, 0, 0, 0))
+
+    glow = Image.new("RGBA", sprite.size, (0, 0, 0, 0))
     g_draw = ImageDraw.Draw(glow)
     g_draw.rounded_rectangle(
-        (card_x, card_y, card_x + card_w, card_y + card_h),
+        (margin, margin, margin + card_w, margin + card_h),
         radius=12,
-        outline=(accent_color[0], accent_color[1], accent_color[2], 180),
+        outline=(accent_color[0], accent_color[1], accent_color[2], 190),
         width=5,
     )
-    glow = glow.filter(ImageFilter.GaussianBlur(radius=5))
-    overlay.alpha_composite(glow)
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=6))
+    sprite.alpha_composite(glow)
 
+    draw = ImageDraw.Draw(sprite)
     draw.rounded_rectangle(
-        (card_x, card_y, card_x + card_w, card_y + card_h),
+        (margin, margin, margin + card_w, margin + card_h),
         radius=12,
-        fill=(10, 14, 22, 195),
+        fill=(10, 14, 22, 205),
         outline=accent_color,
         width=3,
     )
 
+    # Vertical accent bar on left inside card
+    draw.rounded_rectangle(
+        (margin + 10, margin + 12, margin + 16, margin + card_h - 12),
+        radius=3,
+        fill=accent_color,
+    )
+
+    text_x = margin + 28
     if kicker_clean and badge_clean:
-        draw.text((card_x + pad_x, card_y + pad_y), kicker_clean, font=k_font, fill=accent_color)
-        draw.text((card_x + pad_x, card_y + pad_y + 28), badge_clean, font=b_font, fill=WHITE)
+        draw.text((text_x, margin + pad_y), kicker_clean, font=k_font, fill=accent_color)
+        draw.text((text_x, margin + pad_y + 29), badge_clean, font=b_font, fill=WHITE)
     else:
         only = badge_clean or kicker_clean
-        draw.text((card_x + pad_x, card_y + 15), only, font=b_font, fill=WHITE)
+        draw.text((text_x, margin + 16), only, font=b_font, fill=WHITE)
+
+    return sprite
 
 
-def draw_pointer_callout(
+def _paste_sprite_with_alpha(
+    canvas: Image.Image,
+    sprite: Image.Image,
+    dest: tuple[int, int],
+    alpha: float,
+) -> None:
+    if alpha <= 0.01:
+        return
+    if alpha >= 0.99:
+        canvas.alpha_composite(sprite, dest=dest)
+        return
+    faded = sprite.copy()
+    a_band = faded.getchannel("A").point(lambda a: int(a * alpha))
+    faded.putalpha(a_band)
+    canvas.alpha_composite(faded, dest=dest)
+
+
+def _draw_animated_pointer(
     overlay: Image.Image,
     label: str,
     focus_xy: tuple[int, int],
-    accent_color: tuple[int, int, int, int] = NEON_GOLD,
+    t: float,
+    accent_color: tuple[int, int, int, int],
 ) -> None:
-    """Draw the floating detail box + diagonal vector arrow pointing to focus_xy."""
+    """Draw box first (0.15s-0.35s) and extend vector arrow smoothly toward focus_xy (0.30s-0.65s)."""
     clean = (label or "").strip().upper()
-    if not clean:
+    if not clean or t < 0.15:
         return
+
+    box_prog = ease_out_back((t - 0.15) / 0.25)
+    arrow_prog = ease_out_cubic((t - 0.30) / 0.35)
 
     draw = ImageDraw.Draw(overlay)
     font = get_font(24)
@@ -238,118 +282,173 @@ def draw_pointer_callout(
     fx = max(200, min(WIDTH - 200, int(focus_xy[0])))
     fy = max(520, min(1180, int(focus_xy[1])))
 
-    # Place box to the upper-right of the focus ring
     box_x = min(WIDTH - 45 - box_w, fx + 95)
-    box_y = max(360, fy - 165)
-
-    start_xy = (box_x + box_w // 2, box_y + box_h)
-    end_xy = (fx + 18, fy - 18)
+    box_y = int(max(360, fy - 165) - (1.0 - box_prog) * 24)
+    alpha = int(255 * min(1.0, (t - 0.15) / 0.20))
 
     draw.rounded_rectangle(
         (box_x, box_y, box_x + box_w, box_y + box_h),
         radius=10,
-        fill=(10, 14, 22, 215),
-        outline=accent_color,
+        fill=(10, 14, 22, int(220 * (alpha / 255.0))),
+        outline=(accent_color[0], accent_color[1], accent_color[2], alpha),
         width=3,
     )
-    draw.text((box_x + pad_x, box_y + pad_y - 2), clean, font=font, fill=WHITE)
+    draw.text(
+        (box_x + pad_x, box_y + pad_y - 2),
+        clean,
+        font=font,
+        fill=(255, 255, 255, alpha),
+    )
 
-    # Diagonal arrow
-    draw.line([start_xy, end_xy], fill=accent_color, width=5)
-    dx = end_xy[0] - start_xy[0]
-    dy = end_xy[1] - start_xy[1]
-    length = math.hypot(dx, dy) or 1.0
-    ux, uy = dx / length, dy / length
-    px, py = -uy, ux
-    head_len = 20.0
-    head_w = 10.0
-    left_pt = (end_xy[0] - ux * head_len + px * head_w, end_xy[1] - uy * head_len + py * head_w)
-    right_pt = (end_xy[0] - ux * head_len - px * head_w, end_xy[1] - uy * head_len - py * head_w)
-    draw.polygon([end_xy, left_pt, right_pt], fill=accent_color)
+    if arrow_prog > 0.02:
+        start_xy = (box_x + box_w // 2, box_y + box_h)
+        target_xy = (fx + 18, fy - 18)
+        cur_x = start_xy[0] + (target_xy[0] - start_xy[0]) * arrow_prog
+        cur_y = start_xy[1] + (target_xy[1] - start_xy[1]) * arrow_prog
+        cur_end = (cur_x, cur_y)
+
+        draw.line([start_xy, cur_end], fill=accent_color, width=5)
+
+        if arrow_prog > 0.35:
+            dx = target_xy[0] - start_xy[0]
+            dy = target_xy[1] - start_xy[1]
+            length = math.hypot(dx, dy) or 1.0
+            ux, uy = dx / length, dy / length
+            px, py = -uy, ux
+            head_len = 20.0
+            head_w = 10.0
+            left_pt = (cur_x - ux * head_len + px * head_w, cur_y - uy * head_len + py * head_w)
+            right_pt = (cur_x - ux * head_len - px * head_w, cur_y - uy * head_len - py * head_w)
+            draw.polygon([cur_end, left_pt, right_pt], fill=accent_color)
 
 
-def build_static_hud_overlay(
+def render_animated_hud_and_fx(
+    t: float,
+    dur: float,
     title: str,
     kicker: str,
     badge: str,
     pointer_label: str = "",
     focus_xy: tuple[int, int] = (540, 920),
     accent: str = "cyan",
-) -> Image.Image:
-    """Pre-render static HUD elements per scene."""
-    accent_color = resolve_accent_color(accent)
-    overlay = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    draw_top_title(overlay, title, accent_color=accent_color)
-    draw_left_hud_card(overlay, kicker, badge, accent_color=accent_color)
-    if pointer_label:
-        draw_pointer_callout(overlay, pointer_label, focus_xy, accent_color=accent_color)
-    return overlay
-
-
-def render_animated_fx_layer(
-    t: float,
-    focus_xy: tuple[int, int],
-    accent: str = "cyan",
     particles_mode: str = "none",
     show_focus_ring: bool = True,
 ) -> Image.Image:
     """
-    Render per-frame animated HUD pulse ring + floating technical particles
-    (swirl / rise / sparks) matching video_1.mp4.
+    Render complete per-frame animated HUD + motion particles + pulsing target reticle
+    with smooth entrance/exit easing.
     """
     layer = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
     accent_color = resolve_accent_color(accent)
 
-    # 1. Pulsing target ring on critical mechanism point
-    if show_focus_ring:
+    # Fade out gently in final 0.25s of scene so transitions feel fluid
+    exit_alpha = 1.0
+    if dur > 0.6 and t > dur - 0.25:
+        exit_alpha = max(0.0, (dur - t) / 0.25)
+
+    # 1. Animated Title (slides down 32px with cubic ease-out in 0.32s)
+    title_sprite = build_title_sprite(title, accent=accent)
+    if title_sprite is not None:
+        t_prog = ease_out_cubic(t / 0.32)
+        ty = int((TITLE_Y - 160) - (1.0 - t_prog) * 32)
+        _paste_sprite_with_alpha(layer, title_sprite, (0, ty), t_prog * exit_alpha)
+
+    # 2. Animated Left HUD Card (slides in from left with subtle overshoot in 0.38s)
+    card_sprite = build_card_sprite(kicker, badge, accent=accent)
+    if card_sprite is not None and t >= 0.08:
+        c_prog = ease_out_back((t - 0.08) / 0.38)
+        cx = int(30 - (1.0 - c_prog) * 260)
+        c_alpha = min(1.0, (t - 0.08) / 0.22) * exit_alpha
+        _paste_sprite_with_alpha(layer, card_sprite, (cx, 250), c_alpha)
+
+    # 3. Animated Pointer Callout + Vector Arrow
+    if pointer_label:
+        _draw_animated_pointer(layer, pointer_label, focus_xy, t, accent_color)
+
+    # 4. Pulsing Target Reticle with Rotating Crosshair Ticks
+    if show_focus_ring and t >= 0.12:
+        ring_in = ease_out_back((t - 0.12) / 0.30)
         fx = max(160, min(WIDTH - 160, int(focus_xy[0])))
         fy = max(460, min(1220, int(focus_xy[1])))
+
         pulse = 0.5 + 0.5 * math.sin(t * 7.5)
-        r_inner = int(28 + 6 * pulse)
-        r_outer = int(42 + 16 * pulse)
-        alpha_outer = int(160 * (1.0 - pulse))
+        r_inner = int((26 + 5 * pulse) * ring_in)
+        r_outer = int((42 + 18 * pulse) * ring_in)
+        alpha_outer = int(175 * (1.0 - pulse) * exit_alpha)
+        alpha_inner = int(245 * exit_alpha)
 
-        draw.ellipse(
-            (fx - r_outer, fy - r_outer, fx + r_outer, fy + r_outer),
-            outline=(accent_color[0], accent_color[1], accent_color[2], alpha_outer),
-            width=4,
-        )
-        draw.ellipse(
-            (fx - r_inner, fy - r_inner, fx + r_inner, fy + r_inner),
-            outline=accent_color,
-            width=4,
-        )
+        if r_outer > 4 and alpha_outer > 5:
+            draw.ellipse(
+                (fx - r_outer, fy - r_outer, fx + r_outer, fy + r_outer),
+                outline=(accent_color[0], accent_color[1], accent_color[2], alpha_outer),
+                width=4,
+            )
+        if r_inner > 4 and alpha_inner > 5:
+            draw.ellipse(
+                (fx - r_inner, fy - r_inner, fx + r_inner, fy + r_inner),
+                outline=(accent_color[0], accent_color[1], accent_color[2], alpha_inner),
+                width=4,
+            )
+            # 4 rotating tactical ticks around ring
+            for k in range(4):
+                ang = t * 1.6 + k * (math.pi / 2.0)
+                x1 = fx + math.cos(ang) * (r_inner + 4)
+                y1 = fy + math.sin(ang) * (r_inner + 4)
+                x2 = fx + math.cos(ang) * (r_inner + 13)
+                y2 = fy + math.sin(ang) * (r_inner + 13)
+                draw.line(
+                    [(x1, y1), (x2, y2)],
+                    fill=(255, 255, 255, alpha_inner),
+                    width=3,
+                )
 
-    # 2. Animated particle trajectories (pressure bubbles, rising flow, or sparks)
+    # 5. Particle System with Motion Trails & Depth Scaling
     mode = (particles_mode or "none").strip().lower()
     if mode != "none":
-        num_particles = 18
+        num_particles = 22
         for i in range(num_particles):
-            phase = (t * 0.85 + i / num_particles) % 1.0
+            speed = 0.75 + (i % 4) * 0.14
+            phase = (t * speed + i / num_particles) % 1.0
+            prev_phase = max(0.0, phase - 0.035)
+
+            def _pos_at(ph: float) -> tuple[float, float]:
+                if mode == "rise":
+                    px = 540.0 + 185.0 * math.sin(i * 1.7 + ph * 6.5)
+                    py = 1250.0 - ph * 780.0
+                    return px, py
+                if mode == "sparks":
+                    ang = (i * 2.39996) + ph * 2.1
+                    dist = 32.0 + ph * 290.0
+                    return focus_xy[0] + math.cos(ang) * dist, focus_xy[1] + math.sin(ang) * dist
+                # swirl
+                ang = ph * 2.0 * math.pi + i * (2.0 * math.pi / num_particles)
+                rx = 145.0 + 80.0 * math.sin(i * 1.3 + ph * 4.0)
+                ry = 215.0 + 95.0 * math.cos(i * 0.9 + ph * 4.0)
+                return 540.0 + math.cos(ang) * rx, 880.0 + math.sin(ang) * ry
+
+            x_now, y_now = _pos_at(phase)
+            x_prev, y_prev = _pos_at(prev_phase)
+
             if mode == "rise":
-                px = int(540 + 190 * math.sin(i * 1.7 + t * 2.2))
-                py = int(1240 - phase * 760)
                 color = NEON_CYAN if i % 3 != 0 else WHITE
             elif mode == "sparks":
-                angle = (i * 2.399) + t * 1.8
-                dist = 40 + phase * 260
-                px = int(focus_xy[0] + math.cos(angle) * dist)
-                py = int(focus_xy[1] + math.sin(angle) * dist)
-                color = NEON_GOLD if i % 2 == 0 else WHITE
-            else:  # swirl
-                angle = t * 2.4 + i * (2 * math.pi / num_particles)
-                rx = 150 + 75 * math.sin(i * 1.3 + t)
-                ry = 220 + 90 * math.cos(i * 0.9 + t)
-                px = int(540 + math.cos(angle) * rx)
-                py = int(880 + math.sin(angle) * ry)
+                color = NEON_GOLD if i % 2 == 0 else NEON_RED
+            else:
                 color = NEON_GOLD if i % 3 == 0 else NEON_CYAN
 
-            radius = 4 if i % 2 == 0 else 6
-            alpha = int(220 * math.sin(phase * math.pi))
-            if alpha > 10:
+            alpha = int(225 * math.sin(phase * math.pi) * exit_alpha)
+            if alpha > 12:
+                radius = 3 + (i % 4)
+                # Motion trail line
+                draw.line(
+                    [(x_prev, y_prev), (x_now, y_now)],
+                    fill=(color[0], color[1], color[2], alpha // 2),
+                    width=max(2, radius),
+                )
+                # Glowing core dot
                 draw.ellipse(
-                    (px - radius, py - radius, px + radius, py + radius),
+                    (x_now - radius, y_now - radius, x_now + radius, y_now + radius),
                     fill=(color[0], color[1], color[2], alpha),
                 )
 
