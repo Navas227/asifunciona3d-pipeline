@@ -31,7 +31,7 @@ class ShortPlanSchema(BaseModel):
 
 
 def _generate_with_fallback(client: genai.Client, prompt: str, config: dict):
-    models = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+    models = ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
     last_error = None
 
     for model_name in models:
@@ -45,8 +45,12 @@ def _generate_with_fallback(client: genai.Client, prompt: str, config: dict):
                 )
             except (errors.ServerError, errors.APIError) as e:
                 last_error = e
+                # Si es 400 o 404 no tiene sentido reintentar 3 veces el mismo modelo; pasamos al siguiente
+                if getattr(e, "code", None) in (400, 404):
+                    print(f"[topic_generator] {model_name} descartado ({e}). Saltando al siguiente modelo...")
+                    break
                 wait_seconds = 5 * (attempt + 1)
-                print(f"[topic_generator] {model_name} no disponible ({e}). Reintentando en {wait_seconds}s...")
+                print(f"[topic_generator] {model_name} saturado ({e}). Reintentando en {wait_seconds}s...")
                 time.sleep(wait_seconds)
 
     raise RuntimeError(f"No se pudo generar el plan tras probar todos los modelos: {last_error}")
@@ -58,7 +62,11 @@ def generate_daily_plan(history_file: str = "historial.json") -> dict:
         with open(history_file, "r", encoding="utf-8") as f:
             used_topics = json.load(f)
 
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    # Forzamos v1beta para habilitar response_schema y response_mime_type="application/json"
+    client = genai.Client(
+        api_key=os.environ["GEMINI_API_KEY"],
+        http_options={"api_version": "v1beta"},
+    )
     prompt = f"""
     Eres el director creativo del canal de YouTube Shorts 'Así Funciona 3D'.
     Elige un objeto o mecanismo cotidiano que casi nadie sepa cómo funciona por dentro.
