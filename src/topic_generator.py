@@ -1,6 +1,8 @@
 import json
 import os
+import time
 from google import genai
+from google.genai import errors
 from pydantic import BaseModel
 
 
@@ -28,6 +30,28 @@ class ShortPlanSchema(BaseModel):
     scenes: list[SceneSchema]
 
 
+def _generate_with_fallback(client: genai.Client, prompt: str, config: dict):
+    models = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+    last_error = None
+
+    for model_name in models:
+        for attempt in range(3):
+            try:
+                print(f"[topic_generator] Solicitando guion con {model_name} (intento {attempt + 1}/3)...")
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=config,
+                )
+            except (errors.ServerError, errors.APIError) as e:
+                last_error = e
+                wait_seconds = 5 * (attempt + 1)
+                print(f"[topic_generator] {model_name} no disponible ({e}). Reintentando en {wait_seconds}s...")
+                time.sleep(wait_seconds)
+
+    raise RuntimeError(f"No se pudo generar el plan tras probar todos los modelos: {last_error}")
+
+
 def generate_daily_plan(history_file: str = "historial.json") -> dict:
     used_topics = []
     if os.path.exists(history_file):
@@ -45,9 +69,9 @@ def generate_daily_plan(history_file: str = "historial.json") -> dict:
     Los 3 prompts de imagen deben describir cortes transversales 3D hiperrealistas estilo Octane Render sobre fondo negro puro (#000000), iluminación neón azul cian y naranja, verticales 9:16, sin texto, manteniendo exactamente el mismo objeto y ángulo de cámara en las tres fases.
     """
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
+    response = _generate_with_fallback(
+        client=client,
+        prompt=prompt,
         config={
             "response_mime_type": "application/json",
             "response_schema": ShortPlanSchema,
