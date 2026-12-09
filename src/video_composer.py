@@ -37,7 +37,7 @@ from src.hud_renderer import (
 
 FPS = 30
 LOOP_CROSSFADE_S = 0.50
-LOOP_MARGIN_S = 0.30
+LOOP_MARGIN_S = 0.25
 
 
 def _resolve_image_path(
@@ -140,8 +140,8 @@ def compose_short(
 ) -> str:
     """
     Assemble a 1080x1920 30fps vertical Short MP4 using MoviePy 1.0.3,
-    with edge-tts narration, procedural SFX/drone, HUD overlays, dynamic subtitles,
-    smooth zooms, screen shake, and a 0.5s loop crossfade with 0.30s margin.
+    with edge-tts narration, procedural SFX/drone, clean comic-style callouts,
+    dynamic subtitles, smooth zooms, screen shake, and a 0.5s loop crossfade.
     """
     scenes = plan.get("scenes") or []
     if not scenes:
@@ -188,27 +188,32 @@ def compose_short(
                 n_clip = AudioFileClip(mp3_path).set_start(current_time)
                 narration_clips.append(n_clip)
 
-            # Schedule procedural SFX cues
+            # Schedule subtle procedural SFX cues
             if idx > 0:
-                sfx_events.append(("whoosh", max(0.0, current_time - 0.16), 0.55))
+                sfx_events.append(("whoosh", max(0.0, current_time - 0.14), 0.45))
             shake_amp = int(scene.get("shake_amp", 0) or 0)
             shake_dur = float(scene.get("shake_dur", 0.0) or 0.0)
             if shake_amp > 0:
-                sfx_events.append(("clack", current_time + 0.02, 0.72))
+                sfx_events.append(("clack", current_time + 0.02, 0.65))
             else:
-                sfx_events.append(("clack", current_time + 0.04, 0.35))
+                sfx_events.append(("clack", current_time + 0.04, 0.28))
             if idx % 2 == 1:
-                sfx_events.append(("hiss", current_time + 0.22, 0.32))
+                sfx_events.append(("hiss", current_time + 0.20, 0.25))
+
+            callout_xy: Optional[tuple[int, int]] = None
+            if "callout_x" in scene and "callout_y" in scene:
+                callout_xy = (int(scene["callout_x"]), int(scene["callout_y"]))
 
             static_hud = build_static_hud_overlay(
                 title=scene.get("title", ""),
                 badge=scene.get("badge", ""),
                 scene_index=idx,
+                callout_xy=callout_xy,
             )
             subtitle_chunks = group_word_chunks(word_timings)
 
             zoom_start = float(scene.get("zoom_start", 1.0))
-            zoom_end = float(scene.get("zoom_end", 1.1))
+            zoom_end = float(scene.get("zoom_end", 1.12))
 
             def make_scene_frame_fn(
                 bg_img: Image.Image = base_img,
@@ -264,8 +269,7 @@ def compose_short(
 
         total_duration = current_time
 
-        # Synthesize continuous ambient drone + procedural SFX bed
-        audio_bed = synth_ambient_drone(total_duration, sr=SAMPLE_RATE) * 0.45
+        audio_bed = synth_ambient_drone(total_duration, sr=SAMPLE_RATE) * 0.35
         clack_wave = synth_clack(sr=SAMPLE_RATE)
         whoosh_wave = synth_whoosh(sr=SAMPLE_RATE)
         hiss_wave = synth_hiss(sr=SAMPLE_RATE)
@@ -277,7 +281,6 @@ def compose_short(
         for sfx_kind, start_s, gain in sfx_events:
             _mix_sfx_into_bed(audio_bed, sfx_lookup[sfx_kind], start_s, gain=gain)
 
-        # Soft limiter before WAV export
         audio_bed = np.tanh(audio_bed)
         bed_wav_path = save_wav(audio_bed, os.path.join(tmp_dir, "sfx_drone_bed.wav"), sr=SAMPLE_RATE)
         bed_clip = AudioFileClip(bed_wav_path)
