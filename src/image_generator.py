@@ -11,6 +11,26 @@ import requests
 TARGET_SIZE = (1080, 1920)
 POLLINATIONS_COOLDOWN_S = 47
 
+STYLE_SUFFIX = (
+    ", 3D hyperrealistic longitudinal cross-section cutaway, centered vertically, "
+    "pure pitch black background, Octane Render, Cinema 4D, volumetric rim lighting, "
+    "ultra sharp technical illustration, vertical 9:16, no text, no letters, no watermark"
+)
+
+
+def _enrich_prompt(raw_prompt: str) -> str:
+    """Normalize prompt and guarantee the Octane/Cinema4D longitudinal cutaway style."""
+    clean = " ".join(raw_prompt.strip().split())
+    # Strip raw hex tokens so Flux never renders '#000000' or '#00E5FF' as text
+    clean = re.sub(r"#[0-9A-Fa-f]{6}\b", "", clean)
+    clean = re.sub(r"\s{2,}", " ", clean).strip(" ,.")
+
+    if "octane render" not in clean.lower():
+        clean = f"{clean}{STYLE_SUFFIX}"
+    elif "no text" not in clean.lower():
+        clean = f"{clean}, no text, no letters"
+    return clean
+
 
 def _save_vertical_png(image_bytes: bytes, output_path: str) -> str:
     """Decode raw image bytes, normalize to 1080x1920 RGB, and save as PNG."""
@@ -32,10 +52,11 @@ def _extract_retry_seconds(text: str, default: int = 48) -> int:
 
 def _generate_with_pollinations(prompt: str, seed: int = 42, max_retries: int = 6) -> bytes:
     """Generate image via Pollinations Flux endpoint respecting the 1 req / 45s IP rate limit."""
-    encoded_prompt = quote(prompt, safe="")
+    styled_prompt = _enrich_prompt(prompt)
+    encoded_prompt = quote(styled_prompt, safe="")
     url = (
         f"https://image.pollinations.ai/prompt/{encoded_prompt}"
-        f"?width=576&height=1024&model=flux&nologo=true&seed={seed}"
+        f"?width=576&height=1024&model=flux&nologo=true&enhance=false&seed={seed}"
     )
     last_error: Optional[Exception] = None
     for attempt in range(max_retries):
@@ -72,7 +93,8 @@ def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
         raise ValueError("El plan no contiene claves 'prompt_img_X'.")
 
     image_paths: dict[str, str] = {}
-    base_seed = abs(hash(plan.get("slug", "asifunciona3d"))) % 10000
+    # Keep a fixed seed per video so object proportions, lighting and camera stay consistent across all 7 cuts
+    video_seed = abs(hash(plan.get("slug", "asifunciona3d"))) % 100000
 
     for step, p_key in enumerate(prompt_keys, start=1):
         img_key = f"img{step}"
@@ -83,7 +105,7 @@ def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
             time.sleep(POLLINATIONS_COOLDOWN_S)
 
         print(f"[image_generator] Generando {img_key}/{len(prompt_keys)} con Pollinations Flux...")
-        image_bytes = _generate_with_pollinations(plan[p_key], seed=base_seed + step)
+        image_bytes = _generate_with_pollinations(plan[p_key], seed=video_seed)
         _save_vertical_png(image_bytes, out_path)
         image_paths[img_key] = out_path
         print(f"[image_generator] Guardada {img_key} en {out_path} (1080x1920)")
