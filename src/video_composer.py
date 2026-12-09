@@ -5,7 +5,6 @@ from typing import Optional
 
 from PIL import Image, ImageOps
 
-# MoviePy 1.0.3 compatibility shim for Pillow >= 10.0.0
 if not hasattr(Image, "ANTIALIAS"):
     Image.ANTIALIAS = Image.Resampling.LANCZOS
 
@@ -32,12 +31,13 @@ from src.hud_renderer import (
     WIDTH,
     build_static_hud_overlay,
     group_word_chunks,
+    render_animated_fx_layer,
     render_subtitle_strip,
 )
 
 FPS = 30
-LOOP_CROSSFADE_S = 0.50
-LOOP_MARGIN_S = 0.25
+LOOP_CROSSFADE_S = 0.45
+LOOP_MARGIN_S = 0.15
 
 
 def _resolve_image_path(
@@ -45,7 +45,6 @@ def _resolve_image_path(
     image_paths: Optional[dict[str, str]],
     base_dir: Optional[str],
 ) -> str:
-    """Resolve scene['image'] either via generated map ('img1'..'img3') or local path."""
     if image_paths and image_ref in image_paths:
         resolved = image_paths[image_ref]
     elif os.path.isabs(image_ref):
@@ -61,7 +60,6 @@ def _resolve_image_path(
 
 
 def _load_vertical_rgb(path: str) -> Image.Image:
-    """Load an image and normalize it to 1080x1920 RGB."""
     with Image.open(path) as img:
         rgb = img.convert("RGB")
         if rgb.size != (WIDTH, HEIGHT):
@@ -75,7 +73,6 @@ def _zoom_and_shake(
     dx: float = 0.0,
     dy: float = 0.0,
 ) -> Image.Image:
-    """Apply smooth sub-pixel zoom and shake using Pillow EXTENT transform."""
     z = max(float(zoom), 0.5)
     crop_w = WIDTH / z
     crop_h = HEIGHT / z
@@ -96,7 +93,6 @@ def _zoom_and_shake(
 
 
 def _overlay_with_alpha(base_rgba: Image.Image, overlay_rgba: Image.Image, opacity: float) -> None:
-    """Alpha-composite overlay onto base_rgba scaled by opacity in [0, 1]."""
     if opacity <= 0.0:
         return
     if opacity >= 0.999:
@@ -109,7 +105,6 @@ def _overlay_with_alpha(base_rgba: Image.Image, overlay_rgba: Image.Image, opaci
 
 
 def _mix_sfx_into_bed(bed: np.ndarray, sfx: np.ndarray, start_s: float, gain: float = 1.0) -> None:
-    """Add stereo SFX array into the master stereo bed in-place at start_s."""
     start_idx = max(0, int(round(start_s * SAMPLE_RATE)))
     if start_idx >= len(bed):
         return
@@ -120,7 +115,6 @@ def _mix_sfx_into_bed(bed: np.ndarray, sfx: np.ndarray, start_s: float, gain: fl
 
 
 def _fallback_timings_from_subtitle(subtitle: str, duration: float) -> list[dict]:
-    """Generate uniform word timings from subtitle text when narration is absent."""
     words = [w for w in subtitle.strip().split() if w]
     if not words or duration <= 0:
         return []
@@ -138,11 +132,6 @@ def compose_short(
     image_paths: Optional[dict[str, str]] = None,
     base_dir: Optional[str] = None,
 ) -> str:
-    """
-    Assemble a 1080x1920 30fps vertical Short MP4 using MoviePy 1.0.3,
-    with edge-tts narration, procedural SFX/drone, clean comic-style callouts,
-    dynamic subtitles, smooth zooms, screen shake, and a 0.5s loop crossfade.
-    """
     scenes = plan.get("scenes") or []
     if not scenes:
         raise ValueError("El plan no contiene escenas ('scenes').")
@@ -181,39 +170,42 @@ def compose_short(
                 word_timings = _fallback_timings_from_subtitle(subtitle_text, tts_dur)
 
             do_loop_crossfade = bool(scene.get("loop_crossfade", False)) or is_last
-            min_dur = (LOOP_CROSSFADE_S + LOOP_MARGIN_S) if do_loop_crossfade else 1.2
+            min_dur = (LOOP_CROSSFADE_S + LOOP_MARGIN_S) if do_loop_crossfade else 1.1
             scene_dur = max(tts_dur + LOOP_MARGIN_S, min_dur)
 
             if mp3_path:
                 n_clip = AudioFileClip(mp3_path).set_start(current_time)
                 narration_clips.append(n_clip)
 
-            # Schedule subtle procedural SFX cues
+            # Sound design cues
             if idx > 0:
-                sfx_events.append(("whoosh", max(0.0, current_time - 0.14), 0.45))
+                sfx_events.append(("whoosh", max(0.0, current_time - 0.14), 0.50))
             shake_amp = int(scene.get("shake_amp", 0) or 0)
             shake_dur = float(scene.get("shake_dur", 0.0) or 0.0)
             if shake_amp > 0:
-                sfx_events.append(("clack", current_time + 0.02, 0.65))
+                sfx_events.append(("clack", current_time + 0.02, 0.72))
             else:
-                sfx_events.append(("clack", current_time + 0.04, 0.28))
-            if idx % 2 == 1:
-                sfx_events.append(("hiss", current_time + 0.20, 0.25))
+                sfx_events.append(("clack", current_time + 0.04, 0.32))
+            if scene.get("particles") in ("rise", "sparks"):
+                sfx_events.append(("hiss", current_time + 0.18, 0.30))
 
-            callout_xy: Optional[tuple[int, int]] = None
-            if "callout_x" in scene and "callout_y" in scene:
-                callout_xy = (int(scene["callout_x"]), int(scene["callout_y"]))
+            focus_xy = (int(scene.get("focus_x", 540)), int(scene.get("focus_y", 920)))
+            accent = scene.get("accent", "cyan")
+            particles_mode = scene.get("particles", "none")
+            show_ring = idx > 0 and not is_last
 
             static_hud = build_static_hud_overlay(
                 title=scene.get("title", ""),
+                kicker=scene.get("kicker", ""),
                 badge=scene.get("badge", ""),
-                scene_index=idx,
-                callout_xy=callout_xy,
+                pointer_label=scene.get("pointer_label", ""),
+                focus_xy=focus_xy,
+                accent=accent,
             )
             subtitle_chunks = group_word_chunks(word_timings)
 
             zoom_start = float(scene.get("zoom_start", 1.0))
-            zoom_end = float(scene.get("zoom_end", 1.12))
+            zoom_end = float(scene.get("zoom_end", 1.14))
 
             def make_scene_frame_fn(
                 bg_img: Image.Image = base_img,
@@ -223,12 +215,18 @@ def compose_short(
                 s_amp: int = shake_amp,
                 s_dur: float = shake_dur,
                 hud_overlay: Image.Image = static_hud,
+                f_xy: tuple[int, int] = focus_xy,
+                acc: str = accent,
+                p_mode: str = particles_mode,
+                ring_on: bool = show_ring,
                 chunks: list[list[dict]] = subtitle_chunks,
                 loop_xfade: bool = do_loop_crossfade,
             ):
                 def make_frame(t: float) -> np.ndarray:
                     progress = min(max(t / max(dur, 1e-6), 0.0), 1.0)
-                    zoom = z0 + (z1 - z0) * progress
+                    # Smooth ease-in-out zoom curve
+                    eased = progress * progress * (3.0 - 2.0 * progress)
+                    zoom = z0 + (z1 - z0) * eased
 
                     dx = 0.0
                     dy = 0.0
@@ -248,6 +246,16 @@ def compose_short(
                             hud_opacity = 1.0 - alpha
 
                     frame_rgba = frame_rgb.convert("RGBA")
+
+                    # Animated HUD ring + particles
+                    fx_layer = render_animated_fx_layer(
+                        t=t,
+                        focus_xy=f_xy,
+                        accent=acc,
+                        particles_mode=p_mode,
+                        show_focus_ring=ring_on,
+                    )
+                    _overlay_with_alpha(frame_rgba, fx_layer, hud_opacity)
                     _overlay_with_alpha(frame_rgba, hud_overlay, hud_opacity)
 
                     sub_strip = render_subtitle_strip(chunks, t)
@@ -269,7 +277,7 @@ def compose_short(
 
         total_duration = current_time
 
-        audio_bed = synth_ambient_drone(total_duration, sr=SAMPLE_RATE) * 0.35
+        audio_bed = synth_ambient_drone(total_duration, sr=SAMPLE_RATE) * 0.42
         clack_wave = synth_clack(sr=SAMPLE_RATE)
         whoosh_wave = synth_whoosh(sr=SAMPLE_RATE)
         hiss_wave = synth_hiss(sr=SAMPLE_RATE)
