@@ -1,5 +1,6 @@
 from io import BytesIO
 import os
+import re
 import time
 from typing import Optional
 from urllib.parse import quote
@@ -13,11 +14,6 @@ import requests
 TARGET_SIZE = (1080, 1920)
 GEMINI_IMAGE_MODELS = (
     "gemini-2.5-flash-image",
-)
-# Endpoints vigentes de Hugging Face Inference Providers (router.huggingface.co)
-HF_IMAGE_URLS = (
-    "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell",
-    "https://router.huggingface.co/hf-inference/models/stabilityai/stable-diffusion-xl-base-1.0",
 )
 QUOTA_BILLING_MARKERS = (
     "quota",
@@ -106,61 +102,16 @@ def _generate_with_gemini_image(
     raise RuntimeError(f"Gemini Image no pudo generar la imagen: {last_error}")
 
 
-def _generate_with_huggingface(prompt: str, hf_token: str, max_retries: int = 3) -> bytes:
-    """Fallback image generation using Hugging Face router.huggingface.co."""
-    headers = {
-        "Authorization": f"Bearer {hf_token}",
-        "Accept": "image/png",
-    }
-    payload = {
-        "inputs": prompt,
-        "parameters": {
-            "width": 576,
-            "height": 1024,
-            "num_inference_steps": 4,
-        },
-    }
-
-    last_error: Optional[Exception] = None
-    for url in HF_IMAGE_URLS:
-        for attempt in range(max_retries):
-            try:
-                response = requests.post(url, headers=headers, json=payload, timeout=120)
-            except requests.RequestException as req_err:
-                last_error = req_err
-                print(f"[image_generator] Error de red en {url}: {req_err}")
-                break
-
-            if response.status_code == 200 and response.headers.get("content-type", "").startswith("image/"):
-                return response.content
-
-            if response.status_code in (401, 403, 404, 410):
-                last_error = RuntimeError(f"Endpoint HF ({response.status_code}) en {url}: {response.text[:180]}")
-                print(f"[image_generator] {last_error}")
-                break
-
-            if response.status_code in (503, 429):
-                wait_s = 15
-                try:
-                    data = response.json()
-                    wait_s = min(int(float(data.get("estimated_time", 15))) + 2, 45)
-                except ValueError:
-                    pass
-                last_error = RuntimeError(f"HF temporal ({response.status_code}): {response.text[:180]}")
-                if attempt < max_retries - 1:
-                    print(f"[image_generator] HF saturado, esperando {wait_s}s...")
-                    time.sleep(wait_s)
-                    continue
-                break
-
-            last_error = RuntimeError(f"Error en HF ({response.status_code}): {response.text[:200]}")
-            break
-
-    raise RuntimeError(f"No se pudo generar la imagen con Hugging Face: {last_error}")
+def _extract_retry_seconds(text: str, default: int = 48) -> int:
+    """Parse 'Retry after Xs' from Pollinations rate-limit response."""
+    match = re.search(r"retry\s+after\s+(\d+)\s*s", text, re.IGNORECASE)
+    if match:
+        return int(match.group(1)) + 4
+    return default
 
 
-def _generate_with_pollinations(prompt: str, seed: int = 42, max_retries: int = 3) -> bytes:
-    """Second free fallback using Pollinations Flux endpoint (no API key required)."""
+def _generate_with_pollinations(prompt: str, seed: int = 42, max_retries: int = 5) -> bytes:
+    """Generate image via Pollinations Flux endpoint respecting the 1 req / 45s IP rate limit."""
     encoded_prompt = quote(prompt, safe="")
     url = (
         f"https://image.pollinations.ai/prompt/{encoded_prompt}"
@@ -172,11 +123,18 @@ def _generate_with_pollinations(prompt: str, seed: int = 42, max_retries: int = 
             response = requests.get(url, timeout=120)
             if response.status_code == 200 and response.headers.get("content-type", "").startswith("image/"):
                 return response.content
-            last_error = RuntimeError(f"Pollinations ({response.status_code}): {response.text[:180]}")
+
+            body_preview = response.text[:250]
+            last_error = RuntimeError(f"Pollinations ({response.status_code}): {body_preview}")
+
+            if response.status_code in (402, 429, 503):
+                wait_s = _extract_retry_seconds(body_preview, default=48)
+                print(f"[image_generator] Límite de velocidad en Pollinations. Esperando {wait_s}s...")
+                time.sleep(wait_s)
+                continue
         except requests.RequestException as exc:
             last_error = exc
-        if attempt < max_retries - 1:
-            time.sleep(5 * (attempt + 1))
+            time.sleep(10)
 
     raise RuntimeError(f"No se pudo generar la imagen con Pollinations: {last_error}")
 
@@ -186,12 +144,10 @@ def generate_3_images(plan: dict, out_dir: str) -> dict[str, str]:
     Generate the 3 vertical 1080x1920 images from plan['prompt_img_1..3'].
 
     1. Tries Gemini Image (if quota > 0).
-    2. Falls back to Hugging Face router (FLUX.1-schnell / SDXL).
-    3. Falls back to Pollinations Flux if HF has token/provider restrictions.
+    2. Falls back to Pollinations Flux with a 47s cooldown between images.
     """
     os.makedirs(out_dir, exist_ok=True)
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    hf_token = os.environ.get("HF_TOKEN", "").strip()
 
     use_gemini = bool(gemini_key)
     image_paths: dict[str, str] = {}
@@ -216,22 +172,17 @@ def generate_3_images(plan: dict, out_dir: str) -> dict[str, str]:
                 )
             except Exception as exc:
                 if _is_quota_or_billing_error(exc):
-                    print("[image_generator] Gemini Image sin cuota gratuita (limit: 0). Pasando a proveedores abiertos...")
+                    print("[image_generator] Gemini Image sin cuota gratuita (limit: 0). Pasando a Pollinations Flux...")
                     use_gemini = False
                 else:
-                    print(f"[image_generator] Error en Gemini Image ({exc}). Pasando a respaldo...")
+                    print(f"[image_generator] Error en Gemini Image ({exc}). Pasando a Pollinations Flux...")
                     use_gemini = False
 
-        # 2. Respaldo con Hugging Face
-        if image_bytes is None and hf_token:
-            try:
-                print(f"[image_generator] Generando {key} con Hugging Face...")
-                image_bytes = _generate_with_huggingface(prompt, hf_token)
-            except Exception as exc:
-                print(f"[image_generator] Hugging Face falló ({exc}). Probando respaldo Pollinations...")
-
-        # 3. Respaldo final gratuito con Pollinations (misma seed base para consistencia)
+        # 2. Respaldo gratuito con Pollinations (respeta el límite de 1 imagen cada 45s por IP)
         if image_bytes is None:
+            if idx > 1:
+                print("[image_generator] Esperando 47s para respetar el límite gratuito de Pollinations...")
+                time.sleep(47)
             print(f"[image_generator] Generando {key} con Pollinations Flux...")
             image_bytes = _generate_with_pollinations(prompt, seed=100 + idx)
 
