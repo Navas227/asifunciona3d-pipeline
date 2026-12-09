@@ -3,21 +3,18 @@ import math
 import os
 from typing import Optional
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFont
 
 WIDTH = 1080
 HEIGHT = 1920
 
-NEON_CYAN = (0, 229, 255, 255)      # #00E5FF
-NEON_ORANGE = (255, 109, 0, 255)    # #FF6D00
 ACTIVE_YELLOW = (255, 230, 0, 255)  # #FFE600
 WHITE = (255, 255, 255, 255)
-BLACK = (0, 0, 0, 255)
+BLACK = (12, 14, 18, 255)
 
-TITLE_Y = 175
-SUBTITLE_Y = 1400
-SUBTITLE_STRIP_TOP = 1240
-SUBTITLE_STRIP_HEIGHT = 320  # Covers y=[1240, 1560], centered around y=1400
+SUBTITLE_Y = 1460
+SUBTITLE_STRIP_TOP = 1310
+SUBTITLE_STRIP_HEIGHT = 300
 
 FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -107,247 +104,147 @@ def _fit_wrapped_text(
     return font, lines
 
 
-def draw_top_title(overlay: Image.Image, title: str, accent_color: tuple[int, int, int, int] = NEON_CYAN) -> None:
-    """Draw the top title centered around y=175 with a thick black outline."""
-    if not title or not title.strip():
+def draw_clean_callout(
+    overlay: Image.Image,
+    label_text: str,
+    target_xy: tuple[int, int],
+) -> None:
+    """
+    Draw a clean comic/technical white speech-bubble callout with thick black outline
+    and triangular pointer aimed directly at target_xy.
+    """
+    if not label_text or not label_text.strip():
         return
 
     draw = ImageDraw.Draw(overlay)
-    stroke_w = 10
+    pad_x = 26
+    pad_y = 18
+    max_box_w = 540
+
     font, lines = _fit_wrapped_text(
         draw,
-        title.strip().upper(),
-        start_size=64,
-        min_size=36,
-        max_width=WIDTH - 110,
-        max_lines=2,
-        stroke_width=stroke_w,
-    )
-    if not lines:
-        return
-
-    line_metrics = [_measure_text(draw, ln, font, stroke_width=stroke_w) for ln in lines]
-    line_spacing = 10
-    total_h = sum(m[3] for m in line_metrics) + line_spacing * (len(lines) - 1)
-    y_cursor = TITLE_Y - total_h // 2
-
-    for line, (bx, by, bw, bh) in zip(lines, line_metrics):
-        x = (WIDTH - bw) // 2 - bx
-        y = y_cursor - by
-        # Subtle cyan/orange glow shadow behind stroke
-        draw.text(
-            (x, y + 3),
-            line,
-            font=font,
-            fill=(accent_color[0], accent_color[1], accent_color[2], 95),
-            stroke_width=stroke_w + 3,
-            stroke_fill=(0, 0, 0, 200),
-        )
-        draw.text(
-            (x, y),
-            line,
-            font=font,
-            fill=WHITE,
-            stroke_width=stroke_w,
-            stroke_fill=BLACK,
-        )
-        y_cursor += bh + line_spacing
-
-
-def draw_neon_arrow(
-    overlay: Image.Image,
-    start_xy: tuple[int, int],
-    elbow_xy: tuple[int, int],
-    target_xy: tuple[int, int],
-    color: tuple[int, int, int, int] = NEON_CYAN,
-) -> None:
-    """Draw a glowing neon vector elbow arrow from HUD card toward a target point."""
-    glow_layer = Image.new("RGBA", overlay.size, (0, 0, 0, 0))
-    glow_draw = ImageDraw.Draw(glow_layer)
-
-    points = [start_xy, elbow_xy, target_xy]
-    glow_color = (color[0], color[1], color[2], 190)
-    glow_draw.line(points, fill=glow_color, width=10, joint="curve")
-    glow_draw.ellipse(
-        (target_xy[0] - 12, target_xy[1] - 12, target_xy[0] + 12, target_xy[1] + 12),
-        fill=glow_color,
-    )
-    glow_layer = glow_layer.filter(ImageFilter.GaussianBlur(radius=7))
-    overlay.alpha_composite(glow_layer)
-
-    sharp_draw = ImageDraw.Draw(overlay)
-    sharp_draw.line(points, fill=color, width=4, joint="curve")
-
-    # Start anchor dot
-    sharp_draw.ellipse(
-        (start_xy[0] - 6, start_xy[1] - 6, start_xy[0] + 6, start_xy[1] + 6),
-        fill=WHITE,
-        outline=color,
-        width=2,
-    )
-
-    # Vector arrowhead pointing into target_xy
-    dx = target_xy[0] - elbow_xy[0]
-    dy = target_xy[1] - elbow_xy[1]
-    length = math.hypot(dx, dy) or 1.0
-    ux, uy = dx / length, dy / length
-    px, py = -uy, ux  # perpendicular
-
-    head_len = 22.0
-    head_half_w = 10.0
-    tip = target_xy
-    left_pt = (
-        tip[0] - ux * head_len + px * head_half_w,
-        tip[1] - uy * head_len + py * head_half_w,
-    )
-    right_pt = (
-        tip[0] - ux * head_len - px * head_half_w,
-        tip[1] - uy * head_len - py * head_half_w,
-    )
-    sharp_draw.polygon([tip, left_pt, right_pt], fill=color)
-    sharp_draw.ellipse(
-        (target_xy[0] - 5, target_xy[1] - 5, target_xy[0] + 5, target_xy[1] + 5),
-        fill=WHITE,
-    )
-
-
-def draw_hud_card_and_arrow(
-    overlay: Image.Image,
-    badge_text: str,
-    scene_index: int = 0,
-    accent_color: Optional[tuple[int, int, int, int]] = None,
-) -> None:
-    """
-    Draw an auto-sizing HUD badge card measured with textbbox so text never clips,
-    paired with a neon vector arrow pointing toward the 3D subject.
-    """
-    if not badge_text or not badge_text.strip():
-        return
-
-    if accent_color is None:
-        accent_color = NEON_CYAN if scene_index % 2 == 0 else NEON_ORANGE
-
-    measure_draw = ImageDraw.Draw(overlay)
-    pad_x = 28
-    pad_y = 20
-    dot_space = 26
-    max_card_w = 880
-    max_text_w = max_card_w - pad_x * 2 - dot_space
-
-    font, lines = _fit_wrapped_text(
-        measure_draw,
-        badge_text.strip().upper(),
+        label_text.strip().upper(),
         start_size=34,
-        min_size=22,
-        max_width=max_text_w,
-        max_lines=3,
+        min_size=24,
+        max_width=max_box_w - pad_x * 2,
+        max_lines=2,
         stroke_width=0,
     )
     if not lines:
         return
 
-    metrics = [_measure_text(measure_draw, ln, font) for ln in lines]
+    metrics = [_measure_text(draw, ln, font) for ln in lines]
     text_block_w = max(m[2] for m in metrics)
-    line_gap = 8
+    line_gap = 6
     text_block_h = sum(m[3] for m in metrics) + line_gap * (len(lines) - 1)
 
-    card_w = max(200, min(max_card_w, text_block_w + pad_x * 2 + dot_space))
-    card_h = max(72, text_block_h + pad_y * 2)
+    box_w = max(140, text_block_w + pad_x * 2)
+    box_h = max(62, text_block_h + pad_y * 2)
 
-    # Alternate card placement cleanly between left, center, and right below title
-    lane = scene_index % 3
-    if lane == 0:
-        card_x = 70
-        target_xy = (510, 790)
-    elif lane == 1:
-        card_x = max(70, WIDTH - 70 - card_w)
-        target_xy = (570, 820)
+    tx = max(180, min(WIDTH - 180, int(target_xy[0])))
+    ty = max(420, min(1240, int(target_xy[1])))
+
+    # Place callout cleanly above (or below if too high) the target point
+    place_above = ty > 540
+    if place_above:
+        box_y = max(250, ty - 145 - box_h)
     else:
-        card_x = (WIDTH - card_w) // 2
-        target_xy = (540, 770)
+        box_y = min(1150, ty + 135)
 
-    card_y = 320
+    # Shift horizontally away from center if needed so it frames the subject cleanly
+    if tx < WIDTH // 2:
+        box_x = max(55, tx - box_w // 2 - 40)
+    else:
+        box_x = min(WIDTH - 55 - box_w, tx - box_w // 2 + 40)
 
-    # Neon arrow from card bottom edge toward center mechanism
-    start_xy = (card_x + card_w // 2, card_y + card_h)
-    elbow_y = card_y + card_h + 95
-    elbow_xy = (start_xy[0], elbow_y)
-    draw_neon_arrow(overlay, start_xy, elbow_xy, target_xy, color=accent_color)
+    # Anchor base of triangular pointer on the closest edge of the box
+    anchor_x = max(box_x + 28, min(box_x + box_w - 28, tx))
+    if place_above:
+        anchor_y = box_y + box_h - 2
+    else:
+        anchor_y = box_y + 2
 
-    # Glow behind HUD card border
-    card_glow = Image.new("RGBA", overlay.size, (0, 0, 0, 0))
-    cg_draw = ImageDraw.Draw(card_glow)
-    cg_draw.rounded_rectangle(
-        (card_x, card_y, card_x + card_w, card_y + card_h),
-        radius=14,
-        outline=(accent_color[0], accent_color[1], accent_color[2], 150),
-        width=6,
-    )
-    card_glow = card_glow.filter(ImageFilter.GaussianBlur(radius=6))
-    overlay.alpha_composite(card_glow)
+    triangle = [
+        (anchor_x - 16, anchor_y),
+        (anchor_x + 16, anchor_y),
+        (tx, ty),
+    ]
 
-    draw = ImageDraw.Draw(overlay)
-    # Translucent dark HUD background
+    # Soft drop shadow for depth over 3D render
+    shadow_offset = 6
     draw.rounded_rectangle(
-        (card_x, card_y, card_x + card_w, card_y + card_h),
-        radius=14,
-        fill=(8, 16, 28, 212),
-        outline=accent_color,
-        width=3,
+        (box_x + shadow_offset, box_y + shadow_offset, box_x + box_w + shadow_offset, box_y + box_h + shadow_offset),
+        radius=18,
+        fill=(0, 0, 0, 140),
     )
 
-    # Corner tech brackets
-    bracket = 14
-    for cx, cy, sx, sy in (
-        (card_x - 3, card_y - 3, 1, 1),
-        (card_x + card_w + 3, card_y - 3, -1, 1),
-        (card_x - 3, card_y + card_h + 3, 1, -1),
-        (card_x + card_w + 3, card_y + card_h + 3, -1, -1),
-    ):
-        draw.line([(cx, cy), (cx + sx * bracket, cy)], fill=WHITE, width=3)
-        draw.line([(cx, cy), (cx, cy + sy * bracket)], fill=WHITE, width=3)
+    # Outer outline of bubble + pointer
+    draw.polygon(triangle, fill=WHITE, outline=BLACK)
+    draw.rounded_rectangle(
+        (box_x, box_y, box_x + box_w, box_y + box_h),
+        radius=18,
+        fill=WHITE,
+        outline=BLACK,
+        width=5,
+    )
+    # Re-fill interior triangle slightly inside border so seam between box and pointer is seamless
+    inner_y = anchor_y - 3 if place_above else anchor_y + 3
+    draw.polygon(
+        [(anchor_x - 12, inner_y), (anchor_x + 12, inner_y), (tx, ty)],
+        fill=WHITE,
+    )
+    draw.line([(anchor_x - 15, anchor_y), (tx, ty)], fill=BLACK, width=5)
+    draw.line([(anchor_x + 15, anchor_y), (tx, ty)], fill=BLACK, width=5)
 
-    # Status pulse dot
-    dot_cx = card_x + pad_x + 6
-    dot_cy = card_y + card_h // 2
-    draw.ellipse((dot_cx - 7, dot_cy - 7, dot_cx + 7, dot_cy + 7), fill=accent_color)
+    # Small target ring at tip
+    draw.ellipse((tx - 7, ty - 7, tx + 7, ty + 7), fill=WHITE, outline=BLACK, width=4)
 
-    # Centered wrapped badge text inside measured card bounds
-    text_x_base = card_x + pad_x + dot_space
-    y_cursor = card_y + (card_h - text_block_h) // 2
-    for line, (bx, by, _, bh) in zip(lines, metrics):
+    # Draw crisp dark text centered inside white callout
+    y_cursor = box_y + (box_h - text_block_h) // 2
+    for line, (bx, by, lw, bh) in zip(lines, metrics):
+        text_x = box_x + (box_w - lw) // 2 - bx
         draw.text(
-            (text_x_base - bx, y_cursor - by),
+            (text_x, y_cursor - by),
             line,
             font=font,
-            fill=WHITE,
+            fill=BLACK,
         )
         y_cursor += bh + line_gap
 
 
 def build_static_hud_overlay(
-    title: str,
-    badge: str,
+    title: str = "",
+    badge: str = "",
     scene_index: int = 0,
-    accent_color: Optional[tuple[int, int, int, int]] = None,
+    callout_xy: Optional[tuple[int, int]] = None,
 ) -> Image.Image:
-    """Pre-render the static per-scene HUD overlay (title, auto-sized card, neon arrow)."""
-    if accent_color is None:
-        accent_color = NEON_CYAN if scene_index % 2 == 0 else NEON_ORANGE
-
+    """
+    Pre-render the clean minimal callout overlay (no heavy top/bottom bars).
+    Falls back to badge or title if only one is provided.
+    """
     overlay = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    draw_top_title(overlay, title, accent_color=accent_color)
-    draw_hud_card_and_arrow(overlay, badge, scene_index=scene_index, accent_color=accent_color)
+    label = (badge or "").strip()
+    if not label and scene_index > 0:
+        label = (title or "").strip()
+
+    if not label:
+        return overlay
+
+    if callout_xy is None:
+        default_targets = ((490, 820), (590, 860), (520, 780))
+        callout_xy = default_targets[scene_index % len(default_targets)]
+
+    draw_clean_callout(overlay, label, callout_xy)
     return overlay
 
 
 def group_word_chunks(
     word_timings: list[dict],
-    max_words_per_chunk: int = 4,
-    max_width: int = 900,
-    font_size: int = 58,
+    max_words_per_chunk: int = 3,
+    max_width: int = 880,
+    font_size: int = 56,
 ) -> list[list[dict]]:
-    """Split word timing entries into visual subtitle chunks that fit inside max_width."""
+    """Split word timing entries into short, fast-reading 2-3 word subtitle chunks."""
     if not word_timings:
         return []
 
@@ -381,12 +278,10 @@ def group_word_chunks(
 def render_subtitle_strip(
     chunks: list[list[dict]],
     t: float,
-    font_size: int = 58,
+    font_size: int = 56,
 ) -> Optional[Image.Image]:
     """
-    Render dynamic subtitles centered around y=1400 on a 1080x320 RGBA strip.
-    Active word gets a smooth scale-pop effect and yellow (#FFE600) highlight.
-    Returns None if no chunk is active at time t.
+    Render compact dynamic subtitles centered around y=1460 on a 1080x300 RGBA strip.
     """
     if not chunks:
         return None
@@ -397,12 +292,11 @@ def render_subtitle_strip(
     for chunk in chunks:
         c_start = chunk[0]["start"]
         c_end = chunk[-1]["end"]
-        if c_start - 0.05 <= t <= c_end + 0.20:
+        if c_start - 0.05 <= t <= c_end + 0.18:
             active_chunk = chunk
             break
 
     if active_chunk is None:
-        # Hold first chunk briefly at scene start or last chunk until scene margin ends
         if t < chunks[0][0]["start"]:
             active_chunk = chunks[0]
         else:
@@ -425,9 +319,8 @@ def render_subtitle_strip(
     metrics = [_measure_text(draw, word, font, stroke_width=stroke_w) for word in words_upper]
     total_w = sum(m[2] for m in metrics) + space_w * max(len(metrics) - 1, 0)
 
-    # Scale down font cleanly if a chunk happens to exceed safe width
-    if total_w > WIDTH - 90:
-        ratio = (WIDTH - 90) / total_w
+    if total_w > WIDTH - 100:
+        ratio = (WIDTH - 100) / total_w
         font = get_font(max(32, int(font_size * ratio)))
         space_w = _measure_text(draw, " ", font, stroke_width=0)[2] or 12
         metrics = [_measure_text(draw, word, font, stroke_width=stroke_w) for word in words_upper]
@@ -440,13 +333,12 @@ def render_subtitle_strip(
         is_active = idx == active_idx
         if is_active:
             dt = max(0.0, t - word_info["start"])
-            pop_duration = 0.14
+            pop_duration = 0.12
             if dt < pop_duration:
-                pop_scale = 1.08 + 0.16 * math.sin((dt / pop_duration) * math.pi)
+                pop_scale = 1.06 + 0.14 * math.sin((dt / pop_duration) * math.pi)
             else:
-                pop_scale = 1.08
+                pop_scale = 1.06
 
-            # Render active word on a padded sprite and resample for smooth scale pop
             pad = 24
             sprite_w = bw + pad * 2
             sprite_h = bh + pad * 2
@@ -481,21 +373,3 @@ def render_subtitle_strip(
         x_cursor += bw + space_w
 
     return strip
-
-
-def render_hud_frame(
-    base_rgb: Image.Image,
-    title: str,
-    badge: str,
-    chunks: list[list[dict]],
-    t: float,
-    scene_index: int = 0,
-) -> Image.Image:
-    """Convenience helper to render full HUD + dynamic subtitles onto a 1080x1920 image."""
-    frame = base_rgb.convert("RGBA")
-    static_overlay = build_static_hud_overlay(title, badge, scene_index=scene_index)
-    frame.alpha_composite(static_overlay)
-    sub_strip = render_subtitle_strip(chunks, t)
-    if sub_strip is not None:
-        frame.alpha_composite(sub_strip, dest=(0, SUBTITLE_STRIP_TOP))
-    return frame.convert("RGB")
