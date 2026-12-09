@@ -8,7 +8,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.image_generator import generate_3_images
+from src.image_generator import generate_all_images
 from src.topic_generator import generate_daily_plan
 from src.video_composer import compose_short
 from src.youtube_uploader import upload_short
@@ -57,7 +57,7 @@ def _run_auto_mode(
     output_override: Optional[str] = None,
     privacy: str = "public",
 ) -> str:
-    """Run full autonomous daily pipeline: plan -> 3 images -> render -> optional YouTube upload."""
+    """Run full autonomous daily pipeline: plan -> 7 images -> render -> optional YouTube upload."""
     print("[main] Modo autónomo: generando plan diario con Gemini...")
     plan = generate_daily_plan(history_file=history_file)
     slug = plan["slug"]
@@ -71,7 +71,7 @@ def _run_auto_mode(
         json.dump(plan, f, indent=2, ensure_ascii=False)
     print(f"[main] Plan guardado en: {plan_path}")
 
-    image_paths = generate_3_images(plan, out_dir=images_dir)
+    image_paths = generate_all_images(plan, out_dir=images_dir)
 
     output_path = output_override or os.path.join("output", f"{slug}.mp4")
     print(f"[main] Componiendo video en: {output_path}")
