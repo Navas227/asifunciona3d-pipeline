@@ -1,4 +1,60 @@
+name: Renderizar Short 3D
+
 on:
   schedule:
-    - cron: '30 18 * * *'  # Todos los días a las 19:30 (hora peninsular invierno)
+    - cron: '30 18 * * *'
   workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-short:
+    runs-on: ubuntu-latest
+    env:
+      SDL_AUDIODRIVER: dummy
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+      YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+      YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Instalar FFmpeg y fuentes
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Instalar dependencias Python
+        run: pip install -r requirements.txt
+
+      - name: Generar Short autónomo
+        run: |
+          mkdir -p output
+          python src/main.py --auto
+
+      - name: Guardar historial actualizado
+        run: |
+          if [ -f historial.json ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add historial.json
+            git diff --staged --quiet || (git commit -m "chore: actualizar historial de Shorts" && git push)
+          fi
+
+      - name: Subir vídeo MP4 resultante
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: short-renderizado
+          path: output/*.mp4
+          retention-days: 7
