@@ -10,7 +10,10 @@ from PIL import Image, ImageOps
 import requests
 
 TARGET_SIZE = (1080, 1920)
-IMAGEN_MODEL = "imagen-3.0-generate-002"
+GEMINI_IMAGE_MODELS = (
+    "gemini-2.5-flash-image",
+    "gemini-2.0-flash-exp-image-generation",
+)
 HF_FLUX_URLS = (
     "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell",
     "https://api-inference.huggingface.co/models/black-forest-labs/FLUX.1-schnell",
@@ -23,6 +26,8 @@ QUOTA_BILLING_MARKERS = (
     "rate limit",
     "exceeded",
     "payment",
+    "not supported",
+    "enterprise",
     "429",
     "402",
     "403",
@@ -30,10 +35,10 @@ QUOTA_BILLING_MARKERS = (
 
 
 def _is_quota_or_billing_error(exc: Exception) -> bool:
-    """Return True when an exception indicates Imagen quota, billing, or access limits."""
+    """Return True when an exception indicates Gemini image quota, billing, or access limits."""
     if isinstance(exc, APIError):
         status = getattr(exc, "code", None)
-        if status in (400, 402, 403, 429):
+        if status in (400, 402, 403, 404, 429):
             return True
     msg = str(exc).lower()
     return any(marker in msg for marker in QUOTA_BILLING_MARKERS)
@@ -49,24 +54,59 @@ def _save_vertical_png(image_bytes: bytes, output_path: str) -> str:
     return output_path
 
 
-def _generate_with_imagen(prompt: str, api_key: str) -> bytes:
-    """Generate a 9:16 image via Google GenAI Imagen 3."""
-    client = genai.Client(api_key=api_key)
-    response = client.models.generate_images(
-        model=IMAGEN_MODEL,
-        prompt=prompt,
-        config=types.GenerateImagesConfig(
-            number_of_images=1,
-            aspect_ratio="9:16",
-            output_mime_type="image/png",
-        ),
+def _generate_with_gemini_image(
+    prompt: str,
+    api_key: str,
+    reference_images: Optional[list[bytes]] = None,
+) -> bytes:
+    """Generate a 9:16 image via Gemini Developer API multimodal generate_content."""
+    client = genai.Client(
+        api_key=api_key,
+        http_options={"api_version": "v1beta"},
     )
-    if not response.generated_images:
-        raise RuntimeError("Imagen 3 no devolvió ninguna imagen.")
-    image_bytes: Optional[bytes] = response.generated_images[0].image.image_bytes
-    if not image_bytes:
-        raise RuntimeError("Imagen 3 devolvió bytes vacíos.")
-    return image_bytes
+
+    contents: list[object] = [prompt]
+    if reference_images:
+        contents[0] = (
+            "Maintaining the exact same object, camera angle, framing, and Octane Render "
+            "aesthetic on a pure pitch-black background (#000000) as the reference image(s): "
+            + prompt
+        )
+        for ref_bytes in reference_images:
+            contents.append(Image.open(BytesIO(ref_bytes)))
+
+    last_error: Optional[Exception] = None
+    for model_name in GEMINI_IMAGE_MODELS:
+        for attempt in range(2):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_modalities=["IMAGE"],
+                        image_config=types.ImageConfig(aspect_ratio="9:16"),
+                    ),
+                )
+                candidates = getattr(response, "candidates", None) or []
+                for candidate in candidates:
+                    content = getattr(candidate, "content", None)
+                    parts = getattr(content, "parts", None) or []
+                    for part in parts:
+                        inline_data = getattr(part, "inline_data", None)
+                        if inline_data and getattr(inline_data, "data", None):
+                            return inline_data.data
+                raise RuntimeError(f"{model_name} no devolvió datos de imagen en la respuesta.")
+            except Exception as exc:
+                last_error = exc
+                status = getattr(exc, "code", None)
+                if status in (400, 403, 404):
+                    print(f"[image_generator] {model_name} no disponible ({exc}). Probando siguiente modelo...")
+                    break
+                if attempt == 0:
+                    print(f"[image_generator] {model_name} reintentando en 5s ({exc})...")
+                    time.sleep(5)
+
+    raise RuntimeError(f"Gemini Image no pudo generar la imagen: {last_error}")
 
 
 def _generate_with_huggingface(prompt: str, hf_token: str, max_retries: int = 4) -> bytes:
@@ -119,7 +159,8 @@ def generate_3_images(plan: dict, out_dir: str) -> dict[str, str]:
     """
     Generate the 3 vertical 1080x1920 images from plan['prompt_img_1..3'].
 
-    Attempts Google GenAI Imagen 3 first using GEMINI_API_KEY; falls back to
+    Attempts Gemini Developer API image generation first using GEMINI_API_KEY
+    (passing prior images as visual references for consistency); falls back to
     Hugging Face FLUX.1-schnell (HF_TOKEN) on quota/billing errors.
     """
     os.makedirs(out_dir, exist_ok=True)
@@ -128,6 +169,7 @@ def generate_3_images(plan: dict, out_dir: str) -> dict[str, str]:
 
     use_hf_fallback = not bool(gemini_key)
     image_paths: dict[str, str] = {}
+    generated_refs: list[bytes] = []
 
     for idx in (1, 2, 3):
         key = f"img{idx}"
@@ -138,11 +180,18 @@ def generate_3_images(plan: dict, out_dir: str) -> dict[str, str]:
         image_bytes: Optional[bytes] = None
         if not use_hf_fallback:
             try:
-                print(f"[image_generator] Generando {key} con Imagen 3...")
-                image_bytes = _generate_with_imagen(prompt, gemini_key)
+                print(f"[image_generator] Generando {key} con Gemini Image (v1beta)...")
+                image_bytes = _generate_with_gemini_image(
+                    prompt,
+                    gemini_key,
+                    reference_images=generated_refs if generated_refs else None,
+                )
             except Exception as exc:
                 if _is_quota_or_billing_error(exc):
-                    print(f"[image_generator] Imagen 3 sin cuota/facturación ({exc}). Cambiando a Hugging Face FLUX.1-schnell...")
+                    print(
+                        f"[image_generator] Gemini Image sin cuota/acceso ({exc}). "
+                        "Cambiando a Hugging Face FLUX.1-schnell..."
+                    )
                     use_hf_fallback = True
                 else:
                     raise
@@ -150,12 +199,14 @@ def generate_3_images(plan: dict, out_dir: str) -> dict[str, str]:
         if use_hf_fallback:
             if not hf_token:
                 raise EnvironmentError(
-                    "Imagen 3 requiere facturación/cuota y falta HF_TOKEN para el respaldo gratuito con FLUX.1-schnell."
+                    "Gemini Image no está disponible en este nivel de cuota y falta HF_TOKEN "
+                    "para el respaldo gratuito con FLUX.1-schnell."
                 )
             print(f"[image_generator] Generando {key} con Hugging Face FLUX.1-schnell...")
             image_bytes = _generate_with_huggingface(prompt, hf_token)
 
         assert image_bytes is not None
+        generated_refs.append(image_bytes)
         _save_vertical_png(image_bytes, out_path)
         image_paths[key] = out_path
         print(f"[image_generator] Guardada {key} en {out_path} (1080x1920)")
