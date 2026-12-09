@@ -3,7 +3,7 @@ import os
 import tempfile
 from typing import Optional
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageEnhance, ImageOps
 
 if not hasattr(Image, "ANTIALIAS"):
     Image.ANTIALIAS = Image.Resampling.LANCZOS
@@ -29,15 +29,15 @@ from src.hud_renderer import (
     HEIGHT,
     SUBTITLE_STRIP_TOP,
     WIDTH,
-    build_static_hud_overlay,
     group_word_chunks,
-    render_animated_fx_layer,
+    render_animated_hud_and_fx,
     render_subtitle_strip,
 )
 
 FPS = 30
 LOOP_CROSSFADE_S = 0.45
 LOOP_MARGIN_S = 0.15
+CUT_TRANSITION_S = 0.22
 
 
 def _resolve_image_path(
@@ -67,17 +67,25 @@ def _load_vertical_rgb(path: str) -> Image.Image:
         return rgb.copy()
 
 
-def _zoom_and_shake(
+def _camera_transform(
     img: Image.Image,
     zoom: float,
-    dx: float = 0.0,
-    dy: float = 0.0,
+    pan_x: float = 0.0,
+    pan_y: float = 0.0,
 ) -> Image.Image:
-    z = max(float(zoom), 0.5)
+    """Apply smooth 2D camera pan + zoom clamped safely inside image boundaries."""
+    z = max(float(zoom), 1.0)
     crop_w = WIDTH / z
     crop_h = HEIGHT / z
-    cx = WIDTH * 0.5 + dx
-    cy = HEIGHT * 0.5 + dy
+
+    max_pan_x = (WIDTH - crop_w) * 0.5
+    max_pan_y = (HEIGHT - crop_h) * 0.5
+
+    clamped_px = max(-max_pan_x, min(max_pan_x, pan_x))
+    clamped_py = max(-max_pan_y, min(max_pan_y, pan_y))
+
+    cx = WIDTH * 0.5 + clamped_px
+    cy = HEIGHT * 0.5 + clamped_py
     extent = (
         cx - crop_w * 0.5,
         cy - crop_h * 0.5,
@@ -93,9 +101,9 @@ def _zoom_and_shake(
 
 
 def _overlay_with_alpha(base_rgba: Image.Image, overlay_rgba: Image.Image, opacity: float) -> None:
-    if opacity <= 0.0:
+    if opacity <= 0.01:
         return
-    if opacity >= 0.999:
+    if opacity >= 0.99:
         base_rgba.alpha_composite(overlay_rgba)
         return
     faded = overlay_rgba.copy()
@@ -144,8 +152,8 @@ def compose_short(
         loaded_images.append(_load_vertical_rgb(img_path))
 
     first_image = loaded_images[0]
-    first_zoom_start = float(scenes[0].get("zoom_start", 1.0))
-    first_loop_target = _zoom_and_shake(first_image, first_zoom_start)
+    first_zoom_start = max(1.02, float(scenes[0].get("zoom_start", 1.02)))
+    first_loop_target = _camera_transform(first_image, first_zoom_start)
 
     scene_clips: list[VideoClip] = []
     narration_clips: list[AudioFileClip] = []
@@ -179,63 +187,81 @@ def compose_short(
 
             # Sound design cues
             if idx > 0:
-                sfx_events.append(("whoosh", max(0.0, current_time - 0.14), 0.50))
+                sfx_events.append(("whoosh", max(0.0, current_time - 0.14), 0.52))
             shake_amp = int(scene.get("shake_amp", 0) or 0)
             shake_dur = float(scene.get("shake_dur", 0.0) or 0.0)
             if shake_amp > 0:
                 sfx_events.append(("clack", current_time + 0.02, 0.72))
             else:
-                sfx_events.append(("clack", current_time + 0.04, 0.32))
+                sfx_events.append(("clack", current_time + 0.04, 0.34))
             if scene.get("particles") in ("rise", "sparks"):
-                sfx_events.append(("hiss", current_time + 0.18, 0.30))
+                sfx_events.append(("hiss", current_time + 0.18, 0.32))
 
             focus_xy = (int(scene.get("focus_x", 540)), int(scene.get("focus_y", 920)))
             accent = scene.get("accent", "cyan")
             particles_mode = scene.get("particles", "none")
             show_ring = idx > 0 and not is_last
 
-            static_hud = build_static_hud_overlay(
-                title=scene.get("title", ""),
-                kicker=scene.get("kicker", ""),
-                badge=scene.get("badge", ""),
-                pointer_label=scene.get("pointer_label", ""),
-                focus_xy=focus_xy,
-                accent=accent,
-            )
             subtitle_chunks = group_word_chunks(word_timings)
 
-            zoom_start = float(scene.get("zoom_start", 1.0))
-            zoom_end = float(scene.get("zoom_end", 1.14))
+            zoom_start = max(1.02, float(scene.get("zoom_start", 1.03)))
+            zoom_end = max(1.04, float(scene.get("zoom_end", 1.18)))
+
+            # Camera tracks smoothly toward the mechanism's focus point
+            target_pan_x = (focus_xy[0] - WIDTH * 0.5) * 0.45
+            target_pan_y = (focus_xy[1] - HEIGHT * 0.5) * 0.45
 
             def make_scene_frame_fn(
                 bg_img: Image.Image = base_img,
                 dur: float = scene_dur,
                 z0: float = zoom_start,
                 z1: float = zoom_end,
+                t_px: float = target_pan_x,
+                t_py: float = target_pan_y,
                 s_amp: int = shake_amp,
                 s_dur: float = shake_dur,
-                hud_overlay: Image.Image = static_hud,
+                sc_title: str = scene.get("title", ""),
+                sc_kicker: str = scene.get("kicker", ""),
+                sc_badge: str = scene.get("badge", ""),
+                sc_pointer: str = scene.get("pointer_label", ""),
                 f_xy: tuple[int, int] = focus_xy,
                 acc: str = accent,
                 p_mode: str = particles_mode,
                 ring_on: bool = show_ring,
                 chunks: list[list[dict]] = subtitle_chunks,
                 loop_xfade: bool = do_loop_crossfade,
+                has_entry_flash: bool = (idx > 0),
             ):
                 def make_frame(t: float) -> np.ndarray:
                     progress = min(max(t / max(dur, 1e-6), 0.0), 1.0)
-                    # Smooth ease-in-out zoom curve
+                    # Smooth ease-in-out curve for camera motion
                     eased = progress * progress * (3.0 - 2.0 * progress)
-                    zoom = z0 + (z1 - z0) * eased
 
-                    dx = 0.0
-                    dy = 0.0
+                    # Subtle whip-zoom settle at start of cuts (0.0s -> 0.22s)
+                    whip_boost = 0.0
+                    if has_entry_flash and t < CUT_TRANSITION_S:
+                        whip_p = 1.0 - (t / CUT_TRANSITION_S)
+                        whip_boost = 0.09 * (whip_p * whip_p)
+
+                    zoom = z0 + (z1 - z0) * eased + whip_boost
+
+                    # Smooth camera pan toward target + micro handheld float
+                    float_x = math.sin(t * 1.9) * 4.0
+                    float_y = math.cos(t * 1.5) * 4.0
+                    pan_x = t_px * eased + float_x
+                    pan_y = t_py * eased + float_y
+
                     if s_amp > 0 and s_dur > 0.0 and t < s_dur:
                         decay = 1.0 - (t / s_dur)
-                        dx = s_amp * decay * math.sin(t * 47.0)
-                        dy = s_amp * decay * math.cos(t * 59.0)
+                        pan_x += s_amp * decay * math.sin(t * 47.0)
+                        pan_y += s_amp * decay * math.cos(t * 59.0)
 
-                    frame_rgb = _zoom_and_shake(bg_img, zoom, dx=dx, dy=dy)
+                    frame_rgb = _camera_transform(bg_img, zoom, pan_x=pan_x, pan_y=pan_y)
+
+                    # Brief cinematic exposure flash on scene cut
+                    if has_entry_flash and t < 0.14:
+                        flash_factor = 1.0 + 0.32 * (1.0 - t / 0.14)
+                        frame_rgb = ImageEnhance.Brightness(frame_rgb).enhance(flash_factor)
 
                     hud_opacity = 1.0
                     if loop_xfade and dur > LOOP_CROSSFADE_S:
@@ -247,16 +273,20 @@ def compose_short(
 
                     frame_rgba = frame_rgb.convert("RGBA")
 
-                    # Animated HUD ring + particles
-                    fx_layer = render_animated_fx_layer(
+                    # Full per-frame animated HUD + particles + rotating target reticle
+                    hud_fx_layer = render_animated_hud_and_fx(
                         t=t,
+                        dur=dur,
+                        title=sc_title,
+                        kicker=sc_kicker,
+                        badge=sc_badge,
+                        pointer_label=sc_pointer,
                         focus_xy=f_xy,
                         accent=acc,
                         particles_mode=p_mode,
                         show_focus_ring=ring_on,
                     )
-                    _overlay_with_alpha(frame_rgba, fx_layer, hud_opacity)
-                    _overlay_with_alpha(frame_rgba, hud_overlay, hud_opacity)
+                    _overlay_with_alpha(frame_rgba, hud_fx_layer, hud_opacity)
 
                     sub_strip = render_subtitle_strip(chunks, t)
                     if sub_strip is not None:
