@@ -20,6 +20,34 @@ def _has_youtube_credentials() -> bool:
     return all(bool(os.environ.get(var, "").strip()) for var in required)
 
 
+def _extract_yt_metadata(plan: dict) -> tuple[str, str, list[str]]:
+    """Support both youtube_* and yt_* field names safely."""
+    title = (
+        plan.get("youtube_title")
+        or plan.get("yt_title")
+        or plan.get("topic_name")
+        or "Así Funciona 3D"
+    ).strip()
+    if "#shorts" not in title.lower():
+        title = f"{title[:90].strip()} #Shorts"
+
+    description = (
+        plan.get("youtube_description")
+        or plan.get("yt_description")
+        or ""
+    ).strip()
+    if "#shorts" not in description.lower():
+        description = f"{description}\n\n#Shorts #Ingenieria #3D #AsiFunciona".strip()
+
+    raw_tags = plan.get("youtube_tags") or plan.get("yt_tags") or []
+    tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+    for extra in ("Shorts", "Asi Funciona 3D", "Ingenieria 3D"):
+        if extra.lower() not in [t.lower() for t in tags]:
+            tags.append(extra)
+
+    return title[:100], description[:4900], tags[:25]
+
+
 def _run_manual_mode(config_path: str, output_override: Optional[str] = None) -> str:
     """Render a Short from a local JSON configuration and local image assets."""
     abs_config = os.path.abspath(config_path)
@@ -80,11 +108,12 @@ def _run_auto_mode(
 
     if _has_youtube_credentials():
         print("[main] Credenciales de YouTube detectadas. Subiendo Short...")
+        title, description, tags = _extract_yt_metadata(plan)
         upload_short(
             video_path=output_path,
-            title=plan["yt_title"],
-            description=plan["yt_description"],
-            tags=plan["yt_tags"],
+            title=title,
+            description=description,
+            tags=tags,
             privacy=privacy,
         )
     else:
@@ -94,6 +123,31 @@ def _run_auto_mode(
         )
 
     return output_path
+
+
+def _run_upload_existing(
+    video_path: str,
+    title: str,
+    description: str,
+    tags: list[str],
+    privacy: str = "public",
+) -> None:
+    """Upload an already rendered MP4 file directly to YouTube."""
+    if not _has_youtube_credentials():
+        raise EnvironmentError(
+            "Faltan YT_REFRESH_TOKEN, YT_CLIENT_ID o YT_CLIENT_SECRET en el entorno."
+        )
+    if not os.path.exists(video_path):
+        raise FileNotFoundError(f"No existe el vídeo: {video_path}")
+
+    clean_title = title if "#shorts" in title.lower() else f"{title[:90].strip()} #Shorts"
+    upload_short(
+        video_path=video_path,
+        title=clean_title[:100],
+        description=description,
+        tags=tags,
+        privacy=privacy,
+    )
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -110,6 +164,29 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--auto",
         action="store_true",
         help="Modo autónomo: genera tema, imágenes, video MP4 y sube a YouTube si hay credenciales.",
+    )
+    mode_group.add_argument(
+        "--upload-video",
+        type=str,
+        help="Ruta a un MP4 ya renderizado para subirlo directamente a YouTube.",
+    )
+    parser.add_argument(
+        "--title",
+        type=str,
+        default="Así Funciona por Dentro en 3D #Shorts",
+        help="Título del vídeo (usado con --upload-video).",
+    )
+    parser.add_argument(
+        "--description",
+        type=str,
+        default="Ingeniería explicada por dentro en 3D paso a paso. #Shorts #Ingenieria #3D #AsiFunciona",
+        help="Descripción del vídeo (usada con --upload-video).",
+    )
+    parser.add_argument(
+        "--tags",
+        type=str,
+        default="Shorts,Asi Funciona 3D,Ingenieria 3D,Animacion 3D",
+        help="Etiquetas separadas por comas (usadas con --upload-video).",
     )
     parser.add_argument(
         "--output",
@@ -128,7 +205,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=str,
         default="public",
         choices=("public", "unlisted", "private"),
-        help="Visibilidad al subir a YouTube en modo --auto (por defecto: public).",
+        help="Visibilidad al subir a YouTube (por defecto: public).",
     )
     return parser.parse_args(argv)
 
@@ -141,6 +218,15 @@ def main(argv: Optional[list[str]] = None) -> None:
         _run_auto_mode(
             history_file=args.history,
             output_override=args.output,
+            privacy=args.privacy,
+        )
+    elif args.upload_video:
+        tags = [t.strip() for t in args.tags.split(",") if t.strip()]
+        _run_upload_existing(
+            video_path=args.upload_video,
+            title=args.title,
+            description=args.description,
+            tags=tags,
             privacy=args.privacy,
         )
 
