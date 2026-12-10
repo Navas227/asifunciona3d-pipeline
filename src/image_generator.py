@@ -18,26 +18,26 @@ CF_MODELS = (
 )
 
 STYLE_SUFFIX = (
-    ", 3D hyperrealistic longitudinal cross-section cutaway, centered vertically, "
-    "isolated on pure pitch black background, Octane Render, Cinema 4D, "
-    "volumetric studio rim lighting, glowing cyan and copper internal components, "
-    "ultra sharp industrial design render"
+    ", photorealistic macro industrial engineering cutaway, precision CNC machined brushed steel, "
+    "aged brass and anodized aluminum textures, physically based rendering, Unreal Engine 5 path tracing, "
+    "dramatic moody studio rim lighting, subtle warm tungsten and cool steel reflections, "
+    "isolated on pure pitch black #000000 background, ultra sharp 8k macro photography"
 )
 
 
 def _enrich_prompt(raw_prompt: str) -> str:
-    """Clean prompt and enforce consistent Octane/Cinema4D longitudinal cutaway style."""
+    """Clean prompt and enforce photorealistic macro industrial engineering cutaway style."""
     clean = " ".join(raw_prompt.strip().split())
     clean = re.sub(r"#[0-9A-Fa-f]{6}\b", "", clean)
     clean = re.sub(
-        r"\b(no text|no letters|no watermark|without text|vertical 9:16)\b",
+        r"\b(no text|no letters|no watermark|without text|vertical 9:16|glowing neon)\b",
         "",
         clean,
         flags=re.IGNORECASE,
     )
     clean = re.sub(r"\s{2,}", " ", clean).strip(" ,.")
 
-    if "octane render" not in clean.lower():
+    if "path tracing" not in clean.lower():
         clean = f"{clean}{STYLE_SUFFIX}"
     return clean
 
@@ -72,17 +72,15 @@ def _generate_with_cloudflare(
         for attempt in range(3):
             try:
                 if is_flux2:
-                    # flux-2-dev requires multipart/form-data fields
                     multipart_fields = {
                         "prompt": (None, styled_prompt),
                         "width": (None, "768"),
                         "height": (None, "1344"),
-                        "steps": (None, "20"),
+                        "steps": (None, "24"),
                         "seed": (None, str(seed)),
                     }
                     response = requests.post(url, headers=headers, files=multipart_fields, timeout=120)
                 else:
-                    # flux-1-schnell expects JSON payload
                     json_headers = {**headers, "Content-Type": "application/json"}
                     payload = {
                         "prompt": styled_prompt,
@@ -124,7 +122,6 @@ def _extract_retry_seconds(text: str, default: int = 48) -> int:
 
 
 def _generate_with_pollinations_clean(prompt: str, seed: int = 42, max_retries: int = 6) -> bytes:
-    """Fallback free generation at 768x1408 with bottom 64px cropped to remove watermark."""
     styled_prompt = _enrich_prompt(prompt)
     encoded_prompt = quote(styled_prompt, safe="")
     url = (
@@ -137,13 +134,10 @@ def _generate_with_pollinations_clean(prompt: str, seed: int = 42, max_retries: 
             response = requests.get(url, timeout=120)
             if response.status_code == 200 and response.headers.get("content-type", "").startswith("image/"):
                 return response.content
-
             body_preview = response.text[:250]
             last_error = RuntimeError(f"Pollinations ({response.status_code}): {body_preview}")
-
             if response.status_code in (402, 429, 503):
                 wait_s = _extract_retry_seconds(body_preview, default=48)
-                print(f"[image_generator] Límite de velocidad en Pollinations. Esperando {wait_s}s...")
                 time.sleep(wait_s)
                 continue
         except requests.RequestException as exc:
@@ -154,11 +148,6 @@ def _generate_with_pollinations_clean(prompt: str, seed: int = 42, max_retries: 
 
 
 def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
-    """
-    Generate all 7 vertical 1080x1920 images 100% automatically and watermark-free.
-    Primary: Cloudflare Workers AI (@cf/black-forest-labs/flux-2-dev, free tier).
-    Fallback: Cloudflare flux-1-schnell -> Pollinations with bottom watermark cropped out.
-    """
     os.makedirs(out_dir, exist_ok=True)
     cf_account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
     cf_token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
@@ -197,9 +186,7 @@ def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
 
         if image_bytes is None:
             if step > 1:
-                print(f"[image_generator] Esperando {POLLINATIONS_COOLDOWN_S}s antes de {img_key}...")
                 time.sleep(POLLINATIONS_COOLDOWN_S)
-            print(f"[image_generator] Generando {img_key}/{len(prompt_keys)} con Pollinations sin marca...")
             image_bytes = _generate_with_pollinations_clean(plan[p_key], seed=video_seed)
             crop_watermark = 64
 
