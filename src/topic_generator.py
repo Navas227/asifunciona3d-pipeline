@@ -1,34 +1,36 @@
+from datetime import datetime, timezone
 import json
 import os
+import re
 import time
+from typing import Optional
+
 from google import genai
-from google.genai import errors
-from pydantic import BaseModel
+from google.genai import types
+from pydantic import BaseModel, Field
 
 
-class SceneSchema(BaseModel):
-    image: str
-    title: str
-    kicker: str
-    badge: str
-    pointer_label: str = ""
-    focus_x: int = 540
-    focus_y: int = 920
-    accent: str = "cyan"
-    narration: str
-    zoom_start: float
-    zoom_end: float
-    shake_amp: int = 0
-    shake_dur: float = 0.0
-    particles: str = "none"
-    loop_crossfade: bool = False
+class SceneSpec(BaseModel):
+    title: str = Field(description="Título técnico corto en español (2-3 palabras, ej: 'PERCUTOR DE ACERO', '30 MILISEGUNDOS')")
+    kicker: str = Field(description="Etiqueta técnica superior (ej: 'FASE 01 · IMPACTO', 'PRESIÓN INTERNA')")
+    badge: str = Field(description="Dato numérico o pieza clave (ej: '1.200 BARES', 'AGUJA INERCIAL')")
+    pointer_label: str = Field(default="", description="Señalizador de pieza exacta en pantalla (ej: 'MUESCA DE DISPARO' o vacío)")
+    focus_x: int = Field(default=540, description="Coordenada X sobre el mecanismo central (entre 420 y 660)")
+    focus_y: int = Field(default=920, description="Coordenada Y sobre el mecanismo central (entre 720 y 1080)")
+    accent: str = Field(default="cyan", description="Color de acento: 'cyan', 'red' o 'gold'")
+    particles: str = Field(default="none", description="Partículas: 'none', 'rise', 'sparks' o 'swirl'")
+    motion: str = Field(default="zoom_in", description="Movimiento de cámara: 'punch_in', 'zoom_in', 'zoom_out', 'pan_up' o 'shake_hit'")
 
 
-class ShortPlanSchema(BaseModel):
+class DailyVideoPlan(BaseModel):
+    topic_name: str
     slug: str
-    yt_title: str
-    yt_description: str
-    yt_tags: list[str]
+    youtube_title: str
+    youtube_description: str
+    youtube_tags: list[str]
+    hook_sentence: str
+    loop_ending_sentence: str
+    narration_sentences: list[str]
     prompt_img_1: str
     prompt_img_2: str
     prompt_img_3: str
@@ -36,74 +38,105 @@ class ShortPlanSchema(BaseModel):
     prompt_img_5: str
     prompt_img_6: str
     prompt_img_7: str
-    scenes: list[SceneSchema]
+    scenes: list[SceneSpec]
 
 
-def _generate_with_fallback(client: genai.Client, prompt: str, config: dict):
-    models = ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
-    last_error = None
+SYSTEM_PROMPT = """Eres el director creativo y guionista jefe del canal viral de ingeniería 'Así Funciona 3D' (estilo Zack D. Films / Animagraffs).
+Tu misión es generar el plan completo para un YouTube Short de 28-32 segundos con máxima retención y dopamina visual.
 
-    for model_name in models:
+REGLAS DE TEMÁTICA Y GANCHO (CRÍTICAS):
+1. Elige un mecanismo de ALTO IMPACTO visual o extremo (ej: cómo un airbag explota en 30 ms, cómo una bala sale del cañón, cómo un motor a reacción comprime aire a 1.000 °C, cómo un reloj mecánico regula el tiempo, cómo un desfibrilador descarga 2.000 voltios, cómo un ABS frena sin bloquear la rueda, cómo una caja fuerte bloquea un taladro).
+2. La frase 1 (hook_sentence) debe enganchar en 2 segundos con un dato extremo, peligro físico o pregunta imposible de ignorar. PROHIBIDO empezar con "Si giras esto..." o frases aburridas.
+3. Exactamente 7 frases en narration_sentences (10-14 palabras cada una), narradas en español neutro directo, ritmo rápido, explicando paso a paso qué ocurre por dentro.
+4. La frase 7 (loop_ending_sentence) debe terminar abierta ("...y esa es exactamente la razón por la que") para enlazar en bucle perfecto con la frase 1.
+
+REGLAS PARA HUD Y ANIMACIONES (scenes, 7 elementos):
+- PROHIBIDO usar títulos genéricos como "1. EL FALLO OCULTO", "2. LA PIEZA CLAVE", "3. EL MECANISMO" o "4. RESULTADO PERFECTO".
+- Cada título, kicker y badge debe nombrar PIEZAS REALES o DATOS FÍSICOS CONCRETOS del objeto (ej: title="CÁPSULA DE GAS", kicker="DETONACIÓN · 0.03S", badge="300 KM/H").
+- Pon `pointer_label` en 4 o 5 de las 7 escenas señalando la pieza protagonista de ese segundo, con `focus_x` entre 440 y 640 y `focus_y` entre 760 y 1040 (siempre dentro del objeto central, NUNCA en los bordes).
+- Usa `motion="punch_in"` en la escena 1 (golpe de zoom inicial de dopamina) y `motion="shake_hit"` en las escenas de impacto, chispa o disparo (ej. escenas 3 y 6).
+- Usa `particles="sparks"` cuando haya fricción, chispa o explosión, `particles="rise"` cuando suba presión/gas/calor, y `particles="swirl"` para flujo de aire o energía.
+
+REGLAS PARA PROMPTS DE IMAGEN (prompt_img_1 a prompt_img_7, EN INGLÉS):
+- Todos deben describir el MISMO objeto exacto cortado longitudinalmente por la mitad en vista macro de estudio sobre fondo negro puro (#000000), manteniendo exactamente la misma posición vertical centrada, pero mostrando la evolución física fase por fase (reposo -> activación -> presión/ignición -> mecanismo crítico -> liberación -> resultado -> vista completa).
+- Estilo fotorrealista de ingeniería real: acero mecanizado CNC, latón cepillado, cobre real, chispas físicas o flujo de aire sutil, iluminación dramática de estudio. Evita aspecto de juguete o neón excesivo."""
+
+
+def _load_history(history_path: str) -> list[str]:
+    if not os.path.exists(history_path):
+        return []
+    try:
+        with open(history_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return [str(x) for x in data]
+    except (OSError, json.JSONDecodeError):
+        pass
+    return []
+
+
+def _save_history(history_path: str, topics: list[str]) -> None:
+    os.makedirs(os.path.dirname(history_path) or ".", exist_ok=True)
+    with open(history_path, "w", encoding="utf-8") as f:
+        json.dump(topics[-120:], f, indent=2, ensure_ascii=False)
+
+
+def _slugify(text: str) -> str:
+    clean = re.sub(r"[^a-zA-Z0-9\s-]", "", text.lower()).strip()
+    return re.sub(r"[\s_-]+", "-", clean)[:60] or f"short-{int(time.time())}"
+
+
+def generate_daily_plan(
+    api_key: Optional[str] = None,
+    history_path: str = "data/topics_history.json",
+    forced_topic: Optional[str] = None,
+) -> dict:
+    key = (api_key or os.environ.get("GEMINI_API_KEY", "")).strip()
+    if not key:
+        raise EnvironmentError("Falta GEMINI_API_KEY.")
+
+    client = genai.Client(api_key=key)
+    past_topics = _load_history(history_path)
+    avoid_str = ", ".join(past_topics[-40:]) if past_topics else "ninguno todavía"
+
+    user_prompt = (
+        f"Fecha actual: {datetime.now(timezone.utc).strftime('%Y-%m-%d')}.\n"
+        f"Temas ya publicados (NO repetir): {avoid_str}.\n"
+    )
+    if forced_topic:
+        user_prompt += f"Tema obligatorio para hoy: {forced_topic}.\n"
+    else:
+        user_prompt += "Inventa un tema nuevo de ingeniería extrema, balística, automoción, relojería o física cotidiana con enorme impacto visual.\n"
+
+    models_to_try = ("gemini-2.5-flash", "gemini-2.0-flash")
+    last_err: Optional[Exception] = None
+
+    for model_name in models_to_try:
         for attempt in range(3):
             try:
-                print(f"[topic_generator] Solicitando guion con {model_name} (intento {attempt + 1}/3)...")
-                return client.models.generate_content(
+                print(f"[topic_generator] Solicitando guion de alto impacto con {model_name} (intento {attempt + 1}/3)...")
+                response = client.models.generate_content(
                     model=model_name,
-                    contents=prompt,
-                    config=config,
+                    contents=user_prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=SYSTEM_PROMPT,
+                        response_mime_type="application/json",
+                        response_schema=DailyVideoPlan,
+                        temperature=0.85,
+                    ),
                 )
-            except (errors.ServerError, errors.APIError) as e:
-                last_error = e
-                if getattr(e, "code", None) in (400, 404):
-                    break
-                time.sleep(5 * (attempt + 1))
+                plan_obj = DailyVideoPlan.model_validate_json(response.text)
+                plan_dict = plan_obj.model_dump()
+                plan_dict["slug"] = _slugify(plan_dict["slug"] or plan_dict["topic_name"])
 
-    raise RuntimeError(f"No se pudo generar el plan tras probar todos los modelos: {last_error}")
+                if not forced_topic:
+                    past_topics.append(plan_dict["topic_name"])
+                    _save_history(history_path, past_topics)
 
+                return plan_dict
+            except Exception as exc:
+                last_err = exc
+                print(f"[topic_generator] Error en {model_name}: {exc}")
+                time.sleep(3 * (attempt + 1))
 
-def generate_daily_plan(history_file: str = "historial.json") -> dict:
-    used_topics = []
-    if os.path.exists(history_file):
-        with open(history_file, "r", encoding="utf-8") as f:
-            used_topics = json.load(f)
-
-    client = genai.Client(
-        api_key=os.environ["GEMINI_API_KEY"],
-        http_options={"api_version": "v1beta"},
-    )
-    prompt = f"""
-    Eres el director creativo del canal de YouTube Shorts 'Así Funciona 3D'.
-    Elige un objeto icónico con un mecanismo interior visual y sorprendente (ej: un micrófono dinámico, un candado de combinación, un extintor, un reloj mecánico, una granada de fragmentación, un amortiguador hidráulico, una llave dinamométrica, una válvula antirretorno).
-    NO repitas ninguno de estos temas: {used_topics}.
-
-    REGLA DE RITMO ULTRA RÁPIDO (27-31 SEGUNDOS EN TOTAL, 7 ESCENAS):
-    - Cada 'narration' DEBE tener entre 9 y 13 palabras exactas. Frases cortas, directas y con gancho.
-    - Las escenas usan 'img1' a 'img7' en orden:
-      1. 'img1' (accent='red', particles='swirl', shake_amp=8, shake_dur=0.35): Gancho chocante ("Si haces esto con X, pasa esto..."). Title en mayúsculas corto (máx 4 palabras). Kicker="" y badge="".
-      2. 'img2' (accent='red', particles='none'): El fallo si no existiera el mecanismo. Title="1. EL FALLO OCULTO", kicker="FALLO CRÍTICO", badge="ATASCO INTERNO".
-      3. 'img3' (accent='cyan', particles='swirl', shake_amp=5, shake_dur=0.25): La pieza principal que entra en juego. Title="2. LA PIEZA CLAVE", kicker="ACCIÓN MECÁNICA", badge=nombre de la pieza (2 palabras).
-      4. 'img4' (accent='cyan', particles='sparks', shake_amp=7, shake_dur=0.30): Cómo interactúa por dentro. Title="3. EL MECANISMO", kicker="FÍSICA INTERNA", badge=efecto físico (2 palabras).
-      5. 'img5' (accent='gold', particles='rise'): El detalle oculto de ingeniería, con 'pointer_label' de 2 palabras en mayúsculas. Title="EL SECRETO QUE NADIE VE", kicker="INGENIERÍA OCULTA", badge=nombre del secreto.
-      6. 'img6' (accent='cyan', particles='rise', shake_amp=6, shake_dur=0.25): Resultado final limpio al 100%. Title="4. RESULTADO PERFECTO", kicker="SALIDA PURA", badge="EFICIENCIA x100".
-      7. 'img7' (accent='gold', particles='swirl', loop_crossfade=True): Cierre en bucle infinito terminando en frase puente incompleta ("...un truco oculto de precisión que explica por qué") que enlace con la Escena 1. Title="ASÍ FUNCIONA 3D", kicker="ASÍ FUNCIONA 3D", badge="BUCLE PERFECTO".
-
-    REGLAS PARA LOS 7 PROMPTS DE IMAGEN ('prompt_img_1' a 'prompt_img_7', EN INGLÉS, MÁXIMO 40 PALABRAS CADA UNO):
-    - Describe el mismo objeto icónico centrado verticalmente, seccionado por la mitad en corte longitudinal 3D limpio sobre fondo negro puro, Octane Render, Cinema 4D, iluminación volumétrica cian y cobre naranja.
-    - Mantén exactamente el mismo ángulo frontal 3/4 en los 7 prompts, variando solo qué pieza interna brilla en cian o naranja en cada fase.
-    """
-
-    response = _generate_with_fallback(
-        client=client,
-        prompt=prompt,
-        config={
-            "response_mime_type": "application/json",
-            "response_schema": ShortPlanSchema,
-        },
-    )
-    plan = json.loads(response.text)
-
-    used_topics.append(plan["slug"])
-    with open(history_file, "w", encoding="utf-8") as f:
-        json.dump(used_topics, f, indent=2, ensure_ascii=False)
-
-    return plan
+    raise RuntimeError(f"No se pudo generar el plan con Gemini: {last_err}")
