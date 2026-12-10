@@ -47,8 +47,7 @@ Tu misión es generar el plan completo para un YouTube Short de 28-32 segundos c
 REGLAS DE TEMÁTICA Y GANCHO (CRÍTICAS):
 1. Elige un mecanismo de ALTO IMPACTO visual o extremo (ej: cómo un airbag explota en 30 ms, cómo una bala sale del cañón, cómo un motor a reacción comprime aire a 1.000 °C, cómo un reloj mecánico regula el tiempo, cómo un desfibrilador descarga 2.000 voltios, cómo un ABS frena sin bloquear la rueda, cómo una caja fuerte bloquea un taladro).
 2. La frase 1 (hook_sentence) debe enganchar en 2 segundos con un dato extremo, peligro físico o pregunta imposible de ignorar. PROHIBIDO empezar con "Si giras esto..." o frases aburridas.
-3. Exactamente 7 frases en narration_sentences (10-14 palabras cada una), narradas en español neutro directo, ritmo rápido, explicando paso a paso qué ocurre por dentro.
-4. La frase 7 (loop_ending_sentence) debe terminar abierta ("...y esa es exactamente la razón por la que") para enlazar en bucle perfecto con la frase 1.
+3. Exactamente 7 frases en narration_sentences (10-14 palabras cada una), narradas en español neutro directo, ritmo rápido, explicando paso a paso qué ocurre por dentro. La frase 1 de narration_sentences debe coincidir con hook_sentence y la frase 7 debe terminar abierta para enlazar en bucle perfecto con la frase 1.
 
 REGLAS PARA HUD Y ANIMACIONES (scenes, 7 elementos):
 - PROHIBIDO usar títulos genéricos como "1. EL FALLO OCULTO", "2. LA PIEZA CLAVE", "3. EL MECANISMO" o "4. RESULTADO PERFECTO".
@@ -86,17 +85,63 @@ def _slugify(text: str) -> str:
     return re.sub(r"[\s_-]+", "-", clean)[:60] or f"short-{int(time.time())}"
 
 
+def _hydrate_scenes(plan_dict: dict) -> dict:
+    """Ensure every scene in plan['scenes'] has image, narration, subtitle, duration, and loop_crossfade."""
+    sentences = [s.strip() for s in (plan_dict.get("narration_sentences") or []) if str(s).strip()]
+    hook = (plan_dict.get("hook_sentence") or "").strip()
+    ending = (plan_dict.get("loop_ending_sentence") or "").strip()
+
+    if len(sentences) < 7:
+        if hook and (not sentences or sentences[0] != hook):
+            sentences.insert(0, hook)
+        while len(sentences) < 6:
+            sentences.append(sentences[-1] if sentences else hook or "Observa el mecanismo interno en acción.")
+        if ending:
+            sentences.append(ending)
+        else:
+            sentences.append(sentences[-1])
+    else:
+        sentences = sentences[:7]
+        if hook:
+            sentences[0] = hook
+        if ending:
+            sentences[6] = ending
+
+    plan_dict["narration_sentences"] = sentences
+
+    raw_scenes = plan_dict.get("scenes") or []
+    hydrated_scenes: list[dict] = []
+    for idx in range(7):
+        base_scene = dict(raw_scenes[idx]) if idx < len(raw_scenes) else {}
+        narration = sentences[idx]
+        est_duration = max(2.8, round(len(narration.split()) * 0.36, 2))
+
+        base_scene["image"] = f"img{idx + 1}"
+        base_scene["narration"] = narration
+        base_scene["subtitle"] = narration
+        base_scene.setdefault("duration", est_duration)
+        base_scene["loop_crossfade"] = idx == 6
+        if idx == 0 and not base_scene.get("motion"):
+            base_scene["motion"] = "punch_in"
+        hydrated_scenes.append(base_scene)
+
+    plan_dict["scenes"] = hydrated_scenes
+    return plan_dict
+
+
 def generate_daily_plan(
     api_key: Optional[str] = None,
-    history_path: str = "data/topics_history.json",
+    history_file: str = "data/topics_history.json",
+    history_path: Optional[str] = None,
     forced_topic: Optional[str] = None,
 ) -> dict:
+    resolved_history = history_path or history_file
     key = (api_key or os.environ.get("GEMINI_API_KEY", "")).strip()
     if not key:
         raise EnvironmentError("Falta GEMINI_API_KEY.")
 
     client = genai.Client(api_key=key)
-    past_topics = _load_history(history_path)
+    past_topics = _load_history(resolved_history)
     avoid_str = ", ".join(past_topics[-40:]) if past_topics else "ninguno todavía"
 
     user_prompt = (
@@ -126,12 +171,12 @@ def generate_daily_plan(
                     ),
                 )
                 plan_obj = DailyVideoPlan.model_validate_json(response.text)
-                plan_dict = plan_obj.model_dump()
+                plan_dict = _hydrate_scenes(plan_obj.model_dump())
                 plan_dict["slug"] = _slugify(plan_dict["slug"] or plan_dict["topic_name"])
 
                 if not forced_topic:
                     past_topics.append(plan_dict["topic_name"])
-                    _save_history(history_path, past_topics)
+                    _save_history(resolved_history, past_topics)
 
                 return plan_dict
             except Exception as exc:
