@@ -17,29 +17,35 @@ CF_MODELS = (
     "@cf/black-forest-labs/flux-1-schnell",
 )
 
+STYLE_PREFIX = (
+    "Single centered vertical 3D studio product render, one complete object cut open longitudinally "
+    "to reveal internal engineering parts, "
+)
+
 STYLE_SUFFIX = (
-    ", photorealistic macro industrial engineering cutaway, precision CNC machined brushed steel, "
-    "aged brass and anodized aluminum textures, physically based rendering, Unreal Engine 5 path tracing, "
-    "dramatic moody studio rim lighting, subtle warm tungsten and cool steel reflections, "
-    "isolated on pure pitch black #000000 background, ultra sharp 8k macro photography"
+    ", bright clean studio rim lighting, brushed steel, machined brass and copper materials, "
+    "isolated on solid pitch black #000000 background, Octane Render, Cinema 4D, "
+    "hyperrealistic 8k industrial photography, single centered object, no split screen"
 )
 
 
 def _enrich_prompt(raw_prompt: str) -> str:
-    """Clean prompt and enforce photorealistic macro industrial engineering cutaway style."""
+    """Enforce single centered 3D longitudinal cross-section style without split-screen artifacts."""
     clean = " ".join(raw_prompt.strip().split())
     clean = re.sub(r"#[0-9A-Fa-f]{6}\b", "", clean)
     clean = re.sub(
-        r"\b(no text|no letters|no watermark|without text|vertical 9:16|glowing neon)\b",
+        r"\b(no text|no letters|no watermark|without text|vertical 9:16|unreal engine|split)\b",
         "",
         clean,
         flags=re.IGNORECASE,
     )
     clean = re.sub(r"\s{2,}", " ", clean).strip(" ,.")
+    # Keep core subject concise so FLUX-2 focuses 100% on the mechanical object
+    words = clean.split()
+    if len(words) > 42:
+        clean = " ".join(words[:42]).rstrip(" ,.")
 
-    if "path tracing" not in clean.lower():
-        clean = f"{clean}{STYLE_SUFFIX}"
-    return clean
+    return f"{STYLE_PREFIX}{clean}{STYLE_SUFFIX}"
 
 
 def _save_vertical_png(image_bytes: bytes, output_path: str, crop_bottom_px: int = 0) -> str:
