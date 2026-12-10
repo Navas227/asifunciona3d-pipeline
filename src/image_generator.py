@@ -13,33 +13,32 @@ import requests
 
 TARGET_SIZE = (1080, 1920)
 POLLINATIONS_COOLDOWN_S = 47
-
-STYLE_PREFIX = "Single centered vertical 3D product render of "
+ALLOW_POLLINATIONS_FALLBACK = False
 
 STYLE_SUFFIX = (
     " cut in half longitudinally, 3D hyperrealistic cross-section cutaway, "
-    "isolated on pure pitch black #000000 background, Octane Render, Cinema 4D, "
-    "bright volumetric studio rim lighting, glowing cyan and copper internal mechanical components, "
-    "ultra sharp 8k industrial design render, single centered object"
+    "symmetrical front view dead center in frame, isolated on pure pitch black background, "
+    "Octane Render, Cinema 4D, volumetric studio rim lighting, "
+    "glowing cyan and copper internal mechanical components, ultra sharp industrial design render"
 )
 
 
 def _enrich_prompt(raw_prompt: str) -> str:
-    """Enforce the exact bright Octane/Cinema4D longitudinal cutaway style of prueba_flux2."""
+    """Match the exact prompt structure that produced the clean centered cutaway in prueba_flux2."""
     clean = " ".join(raw_prompt.strip().split())
     clean = re.sub(r"#[0-9A-Fa-f]{6}\b", "", clean)
     clean = re.sub(
-        r"\b(no text|no letters|no watermark|without text|vertical 9:16|unreal engine|split|car interior|steering wheel)\b",
+        r"\b(no text|no letters|no watermark|without text|vertical 9:16|unreal engine|split|table|floor|surface|car interior|steering wheel)\b",
         "",
         clean,
         flags=re.IGNORECASE,
     )
     clean = re.sub(r"\s{2,}", " ", clean).strip(" ,.")
     words = clean.split()
-    if len(words) > 28:
-        clean = " ".join(words[:28]).rstrip(" ,.")
+    if len(words) > 22:
+        clean = " ".join(words[:22]).rstrip(" ,.")
 
-    return f"{STYLE_PREFIX}{clean}{STYLE_SUFFIX}"
+    return f"{clean}{STYLE_SUFFIX}"
 
 
 def _save_vertical_png(image_bytes: bytes, output_path: str, crop_bottom_px: int = 0) -> str:
@@ -60,7 +59,7 @@ def _generate_with_flux2_curl(
     api_token: str,
     seed: int,
 ) -> bytes:
-    """Call Cloudflare @cf/black-forest-labs/flux-2-dev via native curl -F (exact multipart format)."""
+    """Call Cloudflare @cf/black-forest-labs/flux-2-dev via native curl -F (12 steps for 2 videos/day)."""
     url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/black-forest-labs/flux-2-dev"
     cmd = [
         "curl",
@@ -77,7 +76,7 @@ def _generate_with_flux2_curl(
         "-F",
         "height=1344",
         "-F",
-        "steps=20",
+        "steps=12",
         "-F",
         f"seed={seed}",
     ]
@@ -89,7 +88,10 @@ def _generate_with_flux2_curl(
                 data = json.loads(proc.stdout)
                 if data.get("success") and data.get("result", {}).get("image"):
                     return base64.b64decode(data["result"]["image"])
-                last_error = RuntimeError(f"flux-2-dev respuesta inválida: {proc.stdout[:260]}")
+                err_txt = proc.stdout[:260]
+                last_error = RuntimeError(f"flux-2-dev respuesta inválida: {err_txt}")
+                if "10,000 neurons" in err_txt or "4006" in err_txt:
+                    break
             except json.JSONDecodeError as exc:
                 last_error = RuntimeError(f"flux-2-dev JSON inválido ({exc}): {proc.stdout[:220]}")
         else:
@@ -104,7 +106,7 @@ def _generate_with_flux1_schnell(
     account_id: str,
     api_token: str,
 ) -> bytes:
-    """Fallback Cloudflare model @cf/black-forest-labs/flux-1-schnell (accepts only prompt & num_steps)."""
+    """Fallback Cloudflare model @cf/black-forest-labs/flux-1-schnell (accepts strictly 'prompt')."""
     url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/black-forest-labs/flux-1-schnell"
     headers = {
         "Authorization": f"Bearer {api_token}",
@@ -112,7 +114,6 @@ def _generate_with_flux1_schnell(
     }
     payload = {
         "prompt": f"Vertical 9:16 portrait composition, {styled_prompt}",
-        "num_steps": 8,
     }
     response = requests.post(url, headers=headers, json=payload, timeout=120)
     if response.status_code == 200:
@@ -175,6 +176,9 @@ def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
     cf_account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
     cf_token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
 
+    if not (cf_account and cf_token) and not ALLOW_POLLINATIONS_FALLBACK:
+        raise EnvironmentError("Faltan CLOUDFLARE_ACCOUNT_ID o CLOUDFLARE_API_TOKEN en GitHub Secrets.")
+
     prompt_keys = sorted(
         [k for k in plan.keys() if k.startswith("prompt_img_")],
         key=lambda k: int(k.split("_")[-1]),
@@ -204,6 +208,10 @@ def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
                     seed=video_seed,
                 )
             except Exception as exc:
+                if not ALLOW_POLLINATIONS_FALLBACK:
+                    raise RuntimeError(
+                        f"Cloudflare agotado o con error (se reinicia a las 00:00 UTC): {exc}"
+                    ) from exc
                 print(f"[image_generator] Cloudflare falló ({exc}). Cambiando a respaldo limpio...")
                 use_cloudflare = False
 
