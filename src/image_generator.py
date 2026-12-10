@@ -6,20 +6,22 @@ import re
 import subprocess
 import time
 from typing import Optional
-from urllib.parse import quote
 
 from PIL import Image, ImageOps
 import requests
 
 TARGET_SIZE = (1080, 1920)
-POLLINATIONS_COOLDOWN_S = 47
-ALLOW_POLLINATIONS_FALLBACK = False
 
 STYLE_SUFFIX = (
     " cut in half longitudinally, 3D hyperrealistic cross-section cutaway, "
     "symmetrical front view dead center in frame, isolated on pure pitch black background, "
     "Octane Render, Cinema 4D, volumetric studio rim lighting, "
     "glowing cyan and copper internal mechanical components, ultra sharp industrial design render"
+)
+
+NVIDIA_FLUX_ENDPOINTS = (
+    "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-dev",
+    "https://ai.api.nvidia.com/v1/genai/stabilityai/stable-diffusion-3-medium",
 )
 
 
@@ -41,12 +43,10 @@ def _enrich_prompt(raw_prompt: str) -> str:
     return f"{clean}{STYLE_SUFFIX}"
 
 
-def _save_vertical_png(image_bytes: bytes, output_path: str, crop_bottom_px: int = 0) -> str:
-    """Decode raw bytes, optionally strip watermark bar, normalize to 1080x1920 RGB, and save."""
+def _save_vertical_png(image_bytes: bytes, output_path: str) -> str:
+    """Decode raw bytes, normalize cleanly to 1080x1920 RGB, and save."""
     with Image.open(BytesIO(image_bytes)) as img:
         rgb = img.convert("RGB")
-        if crop_bottom_px > 0 and rgb.height > crop_bottom_px + 200:
-            rgb = rgb.crop((0, 0, rgb.width, rgb.height - crop_bottom_px))
         if rgb.size != TARGET_SIZE:
             rgb = ImageOps.fit(rgb, TARGET_SIZE, method=Image.Resampling.LANCZOS)
         rgb.save(output_path, format="PNG")
@@ -59,7 +59,7 @@ def _generate_with_flux2_curl(
     api_token: str,
     seed: int,
 ) -> bytes:
-    """Call Cloudflare @cf/black-forest-labs/flux-2-dev via native curl -F (12 steps for 2 videos/day)."""
+    """Call Cloudflare @cf/black-forest-labs/flux-2-dev via native curl -F (12 steps)."""
     url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/black-forest-labs/flux-2-dev"
     cmd = [
         "curl",
@@ -90,7 +90,7 @@ def _generate_with_flux2_curl(
                     return base64.b64decode(data["result"]["image"])
                 err_txt = proc.stdout[:260]
                 last_error = RuntimeError(f"flux-2-dev respuesta inválida: {err_txt}")
-                if "10,000 neurons" in err_txt or "4006" in err_txt:
+                if "10,000 neurons" in err_txt or "4006" in err_txt or "Authentication" in err_txt:
                     break
             except json.JSONDecodeError as exc:
                 last_error = RuntimeError(f"flux-2-dev JSON inválido ({exc}): {proc.stdout[:220]}")
@@ -101,83 +101,121 @@ def _generate_with_flux2_curl(
     raise RuntimeError(str(last_error))
 
 
-def _generate_with_flux1_schnell(
+def _generate_with_nvidia_nim(
     styled_prompt: str,
-    account_id: str,
-    api_token: str,
+    api_key: str,
+    seed: int,
 ) -> bytes:
-    """Fallback Cloudflare model @cf/black-forest-labs/flux-1-schnell (accepts strictly 'prompt')."""
-    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/black-forest-labs/flux-1-schnell"
+    """Generate high-detail vertical render via NVIDIA NIM (FLUX.1-dev with SD3 fallback)."""
     headers = {
-        "Authorization": f"Bearer {api_token}",
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "application/json",
         "Content-Type": "application/json",
     }
-    payload = {
-        "prompt": f"Vertical 9:16 portrait composition, {styled_prompt}",
-    }
-    response = requests.post(url, headers=headers, json=payload, timeout=120)
-    if response.status_code == 200:
-        data = response.json()
-        b64_img = data.get("result", {}).get("image")
-        if b64_img:
-            return base64.b64decode(b64_img)
-    raise RuntimeError(f"flux-1-schnell ({response.status_code}): {response.text[:240]}")
-
-
-def _generate_with_cloudflare(
-    prompt: str,
-    account_id: str,
-    api_token: str,
-    seed: int = 42,
-) -> bytes:
-    styled_prompt = _enrich_prompt(prompt)
-    try:
-        return _generate_with_flux2_curl(styled_prompt, account_id, api_token, seed)
-    except Exception as flux2_err:
-        print(f"[image_generator] flux-2-dev aviso ({flux2_err}), probando flux-1-schnell...")
-        return _generate_with_flux1_schnell(styled_prompt, account_id, api_token)
-
-
-def _extract_retry_seconds(text: str, default: int = 48) -> int:
-    match = re.search(r"retry\s+after\s+(\d+)\s*s", text, re.IGNORECASE)
-    if match:
-        return int(match.group(1)) + 4
-    return default
-
-
-def _generate_with_pollinations_clean(prompt: str, seed: int = 42, max_retries: int = 6) -> bytes:
-    styled_prompt = _enrich_prompt(prompt)
-    encoded_prompt = quote(styled_prompt, safe="")
-    url = (
-        f"https://image.pollinations.ai/prompt/{encoded_prompt}"
-        f"?width=768&height=1408&model=flux&nologo=true&enhance=true&seed={seed}"
-    )
     last_error: Optional[Exception] = None
-    for attempt in range(max_retries):
-        try:
-            response = requests.get(url, timeout=120)
-            if response.status_code == 200 and response.headers.get("content-type", "").startswith("image/"):
-                return response.content
-            body_preview = response.text[:250]
-            last_error = RuntimeError(f"Pollinations ({response.status_code}): {body_preview}")
-            if response.status_code in (402, 429, 503):
-                wait_s = _extract_retry_seconds(body_preview, default=48)
-                time.sleep(wait_s)
-                continue
-        except requests.RequestException as exc:
-            last_error = exc
-            time.sleep(10)
 
-    raise RuntimeError(f"No se pudo generar la imagen con Pollinations: {last_error}")
+    for endpoint in NVIDIA_FLUX_ENDPOINTS:
+        is_flux = "flux" in endpoint
+        payload = (
+            {
+                "prompt": styled_prompt,
+                "mode": "base",
+                "cfg_scale": 3.5,
+                "width": 768,
+                "height": 1344,
+                "seed": seed,
+                "steps": 28,
+            }
+            if is_flux
+            else {
+                "prompt": styled_prompt,
+                "cfg_scale": 5.0,
+                "aspect_ratio": "9:16",
+                "seed": seed,
+                "steps": 30,
+            }
+        )
+
+        for attempt in range(3):
+            try:
+                response = requests.post(endpoint, headers=headers, json=payload, timeout=150)
+                if response.status_code == 200:
+                    data = response.json()
+                    artifacts = data.get("artifacts") or []
+                    b64_img = (
+                        artifacts[0].get("base64")
+                        if artifacts
+                        else data.get("image") or data.get("b64_json")
+                    )
+                    if b64_img:
+                        return base64.b64decode(b64_img)
+                    last_error = RuntimeError(f"NVIDIA NIM sin imagen en respuesta: {str(data)[:220]}")
+                else:
+                    last_error = RuntimeError(
+                        f"NVIDIA NIM {endpoint.split('/')[-1]} ({response.status_code}): {response.text[:240]}"
+                    )
+                    if response.status_code in (401, 403, 404):
+                        break
+                    if response.status_code in (429, 500, 502, 503, 504):
+                        time.sleep(8 * (attempt + 1))
+                        continue
+                    break
+            except requests.RequestException as exc:
+                last_error = exc
+                time.sleep(6)
+
+    raise RuntimeError(f"NVIDIA NIM falló: {last_error}")
+
+
+def _build_providers() -> list[dict]:
+    """Assemble ordered list of configured high-quality image providers."""
+    providers: list[dict] = []
+
+    cf_id_1 = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    cf_tok_1 = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+    if cf_id_1 and cf_tok_1:
+        providers.append(
+            {
+                "name": "Cloudflare #1 (FLUX.2-dev)",
+                "type": "cloudflare",
+                "account_id": cf_id_1,
+                "api_token": cf_tok_1,
+            }
+        )
+
+    cf_id_2 = os.environ.get("CLOUDFLARE_ACCOUNT_ID_2", "").strip()
+    cf_tok_2 = os.environ.get("CLOUDFLARE_API_TOKEN_2", "").strip()
+    if cf_id_2 and cf_tok_2:
+        providers.append(
+            {
+                "name": "Cloudflare #2 (FLUX.2-dev)",
+                "type": "cloudflare",
+                "account_id": cf_id_2,
+                "api_token": cf_tok_2,
+            }
+        )
+
+    nvidia_key = os.environ.get("NVIDIA_API_KEY", "").strip()
+    if nvidia_key:
+        providers.append(
+            {
+                "name": "NVIDIA NIM (FLUX.1-dev)",
+                "type": "nvidia",
+                "api_key": nvidia_key,
+            }
+        )
+
+    return providers
 
 
 def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
     os.makedirs(out_dir, exist_ok=True)
-    cf_account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
-    cf_token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
-
-    if not (cf_account and cf_token) and not ALLOW_POLLINATIONS_FALLBACK:
-        raise EnvironmentError("Faltan CLOUDFLARE_ACCOUNT_ID o CLOUDFLARE_API_TOKEN en GitHub Secrets.")
+    providers = _build_providers()
+    if not providers:
+        raise EnvironmentError(
+            "No hay proveedores configurados. Añade CLOUDFLARE_ACCOUNT_ID/CLOUDFLARE_API_TOKEN, "
+            "CLOUDFLARE_ACCOUNT_ID_2/CLOUDFLARE_API_TOKEN_2 o NVIDIA_API_KEY en GitHub Secrets."
+        )
 
     prompt_keys = sorted(
         [k for k in plan.keys() if k.startswith("prompt_img_")],
@@ -188,41 +226,44 @@ def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
 
     image_paths: dict[str, str] = {}
     video_seed = abs(hash(plan.get("slug", "asifunciona3d"))) % 100000
-    use_cloudflare = bool(cf_account and cf_token)
+    active_idx = 0
 
     for step, p_key in enumerate(prompt_keys, start=1):
         img_key = f"img{step}"
         out_path = os.path.join(out_dir, f"{img_key}.png")
+        styled_prompt = _enrich_prompt(plan[p_key])
         image_bytes: Optional[bytes] = None
-        crop_watermark = 0
+        last_err: Optional[Exception] = None
 
-        if use_cloudflare:
+        while active_idx < len(providers):
+            provider = providers[active_idx]
             try:
                 if step > 1:
-                    time.sleep(1.5)
-                print(f"[image_generator] Generando {img_key}/{len(prompt_keys)} con Cloudflare FLUX.2-dev (768x1344)...")
-                image_bytes = _generate_with_cloudflare(
-                    plan[p_key],
-                    account_id=cf_account,
-                    api_token=cf_token,
-                    seed=video_seed,
-                )
+                    time.sleep(2.0 if provider["type"] == "nvidia" else 1.2)
+                print(f"[image_generator] Generando {img_key}/{len(prompt_keys)} con {provider['name']}...")
+                if provider["type"] == "cloudflare":
+                    image_bytes = _generate_with_flux2_curl(
+                        styled_prompt,
+                        account_id=provider["account_id"],
+                        api_token=provider["api_token"],
+                        seed=video_seed,
+                    )
+                else:
+                    image_bytes = _generate_with_nvidia_nim(
+                        styled_prompt,
+                        api_key=provider["api_key"],
+                        seed=video_seed,
+                    )
+                break
             except Exception as exc:
-                if not ALLOW_POLLINATIONS_FALLBACK:
-                    raise RuntimeError(
-                        f"Cloudflare agotado o con error (se reinicia a las 00:00 UTC): {exc}"
-                    ) from exc
-                print(f"[image_generator] Cloudflare falló ({exc}). Cambiando a respaldo limpio...")
-                use_cloudflare = False
+                last_err = exc
+                print(f"[image_generator] {provider['name']} agotado/error ({exc}). Saltando al siguiente respaldo...")
+                active_idx += 1
 
         if image_bytes is None:
-            if step > 1:
-                time.sleep(POLLINATIONS_COOLDOWN_S)
-            print(f"[image_generator] Generando {img_key}/{len(prompt_keys)} con Pollinations sin marca...")
-            image_bytes = _generate_with_pollinations_clean(plan[p_key], seed=video_seed)
-            crop_watermark = 64
+            raise RuntimeError(f"Todos los proveedores de imagen fallaron en {img_key}: {last_err}")
 
-        _save_vertical_png(image_bytes, out_path, crop_bottom_px=crop_watermark)
+        _save_vertical_png(image_bytes, out_path)
         image_paths[img_key] = out_path
         print(f"[image_generator] Guardada {img_key} en {out_path} (1080x1920)")
 
