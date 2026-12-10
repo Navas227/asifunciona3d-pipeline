@@ -1,18 +1,20 @@
+import base64
 from io import BytesIO
 import os
 import re
 import time
 from typing import Optional
+from urllib.parse import quote
 
-from huggingface_hub import InferenceClient
 from PIL import Image, ImageOps
+import requests
 
 TARGET_SIZE = (1080, 1920)
+POLLINATIONS_COOLDOWN_S = 47
 
-HF_MODELS = (
-    "black-forest-labs/FLUX.1-dev",
-    "black-forest-labs/FLUX.1-schnell",
-    "stabilityai/stable-diffusion-xl-base-1.0",
+CF_MODELS = (
+    "@cf/black-forest-labs/flux-2-dev",
+    "@cf/black-forest-labs/flux-1-schnell",
 )
 
 STYLE_SUFFIX = (
@@ -40,61 +42,127 @@ def _enrich_prompt(raw_prompt: str) -> str:
     return clean
 
 
-def _save_vertical_pil(img: Image.Image, output_path: str) -> str:
-    """Normalize PIL image to 1080x1920 RGB and save as PNG."""
-    rgb = img.convert("RGB")
-    if rgb.size != TARGET_SIZE:
-        rgb = ImageOps.fit(rgb, TARGET_SIZE, method=Image.Resampling.LANCZOS)
-    rgb.save(output_path, format="PNG")
+def _save_vertical_png(image_bytes: bytes, output_path: str, crop_bottom_px: int = 0) -> str:
+    """Decode raw bytes, optionally strip watermark bar, normalize to 1080x1920 RGB, and save."""
+    with Image.open(BytesIO(image_bytes)) as img:
+        rgb = img.convert("RGB")
+        if crop_bottom_px > 0 and rgb.height > crop_bottom_px + 200:
+            rgb = rgb.crop((0, 0, rgb.width, rgb.height - crop_bottom_px))
+        if rgb.size != TARGET_SIZE:
+            rgb = ImageOps.fit(rgb, TARGET_SIZE, method=Image.Resampling.LANCZOS)
+        rgb.save(output_path, format="PNG")
     return output_path
 
 
-def _generate_with_hf_router(prompt: str, hf_token: str, seed: int = 42) -> Image.Image:
-    """Generate 768x1344 image via Hugging Face Inference Router (provider='auto')."""
+def _generate_with_cloudflare(
+    prompt: str,
+    account_id: str,
+    api_token: str,
+    seed: int = 42,
+) -> bytes:
+    """Generate clean 768x1344 FLUX image via Cloudflare Workers AI Free Tier."""
+    headers = {"Authorization": f"Bearer {api_token}"}
     styled_prompt = _enrich_prompt(prompt)
-    client = InferenceClient(provider="auto", api_key=hf_token)
 
     last_error: Optional[Exception] = None
-    for model_id in HF_MODELS:
-        is_dev = "dev" in model_id.lower()
-        is_flux = "flux" in model_id.lower()
-        steps = 24 if is_dev else (4 if is_flux else 28)
-        guidance = 3.5 if is_dev else (0.0 if is_flux else 7.0)
+    for model_id in CF_MODELS:
+        url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model_id}"
+        is_flux2 = "flux-2" in model_id
 
-        for attempt in range(2):
+        for attempt in range(3):
             try:
-                img = client.text_to_image(
-                    prompt=styled_prompt,
-                    model=model_id,
-                    width=768,
-                    height=1344,
-                    num_inference_steps=steps,
-                    guidance_scale=guidance,
-                    seed=seed,
-                )
-                return img
-            except Exception as exc:
-                last_error = exc
-                err_str = str(exc)
-                print(f"[image_generator] {model_id} falló (intento {attempt + 1}/2): {err_str[:180]}")
-                if any(code in err_str for code in ("400", "404", "410", "not supported", "deprecated")):
-                    break
-                time.sleep(8 * (attempt + 1))
+                if is_flux2:
+                    # flux-2-dev requires multipart/form-data fields
+                    multipart_fields = {
+                        "prompt": (None, styled_prompt),
+                        "width": (None, "768"),
+                        "height": (None, "1344"),
+                        "steps": (None, "20"),
+                        "seed": (None, str(seed)),
+                    }
+                    response = requests.post(url, headers=headers, files=multipart_fields, timeout=120)
+                else:
+                    # flux-1-schnell expects JSON payload
+                    json_headers = {**headers, "Content-Type": "application/json"}
+                    payload = {
+                        "prompt": styled_prompt,
+                        "width": 768,
+                        "height": 1344,
+                        "steps": 8,
+                        "seed": seed,
+                    }
+                    response = requests.post(url, headers=json_headers, json=payload, timeout=120)
 
-    raise RuntimeError(f"No se pudo generar la imagen con Hugging Face Router: {last_error}")
+                if response.status_code == 200:
+                    data = response.json()
+                    b64_img = data.get("result", {}).get("image")
+                    if b64_img:
+                        return base64.b64decode(b64_img)
+                    last_error = RuntimeError(f"Cloudflare {model_id} sin imagen: {str(data)[:220]}")
+                else:
+                    last_error = RuntimeError(
+                        f"Cloudflare {model_id} ({response.status_code}): {response.text[:240]}"
+                    )
+                    if response.status_code in (400, 404):
+                        break
+                    if response.status_code in (429, 500, 502, 503):
+                        time.sleep(6 * (attempt + 1))
+                        continue
+                    break
+            except requests.RequestException as exc:
+                last_error = exc
+                time.sleep(5)
+
+    raise RuntimeError(f"Cloudflare Workers AI falló: {last_error}")
+
+
+def _extract_retry_seconds(text: str, default: int = 48) -> int:
+    match = re.search(r"retry\s+after\s+(\d+)\s*s", text, re.IGNORECASE)
+    if match:
+        return int(match.group(1)) + 4
+    return default
+
+
+def _generate_with_pollinations_clean(prompt: str, seed: int = 42, max_retries: int = 6) -> bytes:
+    """Fallback free generation at 768x1408 with bottom 64px cropped to remove watermark."""
+    styled_prompt = _enrich_prompt(prompt)
+    encoded_prompt = quote(styled_prompt, safe="")
+    url = (
+        f"https://image.pollinations.ai/prompt/{encoded_prompt}"
+        f"?width=768&height=1408&model=flux&nologo=true&enhance=true&seed={seed}"
+    )
+    last_error: Optional[Exception] = None
+    for attempt in range(max_retries):
+        try:
+            response = requests.get(url, timeout=120)
+            if response.status_code == 200 and response.headers.get("content-type", "").startswith("image/"):
+                return response.content
+
+            body_preview = response.text[:250]
+            last_error = RuntimeError(f"Pollinations ({response.status_code}): {body_preview}")
+
+            if response.status_code in (402, 429, 503):
+                wait_s = _extract_retry_seconds(body_preview, default=48)
+                print(f"[image_generator] Límite de velocidad en Pollinations. Esperando {wait_s}s...")
+                time.sleep(wait_s)
+                continue
+        except requests.RequestException as exc:
+            last_error = exc
+            time.sleep(10)
+
+    raise RuntimeError(f"No se pudo generar la imagen con Pollinations: {last_error}")
 
 
 def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
     """
-    Generate all 7 vertical 1080x1920 images watermark-free via Hugging Face Router.
+    Generate all 7 vertical 1080x1920 images 100% automatically and watermark-free.
+    Primary: Cloudflare Workers AI (@cf/black-forest-labs/flux-2-dev, free tier).
+    Fallback: Cloudflare flux-1-schnell -> Pollinations with bottom watermark cropped out.
     """
-    hf_token = os.environ.get("HF_TOKEN", "").strip()
-    if not hf_token:
-        raise EnvironmentError(
-            "Falta la variable de entorno HF_TOKEN. Añade tu token gratuito de Hugging Face en GitHub Secrets."
-        )
-
     os.makedirs(out_dir, exist_ok=True)
+    cf_account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    cf_token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+
     prompt_keys = sorted(
         [k for k in plan.keys() if k.startswith("prompt_img_")],
         key=lambda k: int(k.split("_")[-1]),
@@ -104,17 +172,38 @@ def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
 
     image_paths: dict[str, str] = {}
     video_seed = abs(hash(plan.get("slug", "asifunciona3d"))) % 100000
+    use_cloudflare = bool(cf_account and cf_token)
 
     for step, p_key in enumerate(prompt_keys, start=1):
         img_key = f"img{step}"
         out_path = os.path.join(out_dir, f"{img_key}.png")
+        image_bytes: Optional[bytes] = None
+        crop_watermark = 0
 
-        if step > 1:
-            time.sleep(2)
+        if use_cloudflare:
+            try:
+                if step > 1:
+                    time.sleep(1.5)
+                print(f"[image_generator] Generando {img_key}/{len(prompt_keys)} con Cloudflare FLUX.2-dev (768x1344)...")
+                image_bytes = _generate_with_cloudflare(
+                    plan[p_key],
+                    account_id=cf_account,
+                    api_token=cf_token,
+                    seed=video_seed,
+                )
+            except Exception as exc:
+                print(f"[image_generator] Cloudflare falló ({exc}). Cambiando a respaldo limpio...")
+                use_cloudflare = False
 
-        print(f"[image_generator] Generando {img_key}/{len(prompt_keys)} con HF Router (768x1344)...")
-        pil_img = _generate_with_hf_router(plan[p_key], hf_token=hf_token, seed=video_seed)
-        _save_vertical_pil(pil_img, out_path)
+        if image_bytes is None:
+            if step > 1:
+                print(f"[image_generator] Esperando {POLLINATIONS_COOLDOWN_S}s antes de {img_key}...")
+                time.sleep(POLLINATIONS_COOLDOWN_S)
+            print(f"[image_generator] Generando {img_key}/{len(prompt_keys)} con Pollinations sin marca...")
+            image_bytes = _generate_with_pollinations_clean(plan[p_key], seed=video_seed)
+            crop_watermark = 64
+
+        _save_vertical_png(image_bytes, out_path, crop_bottom_px=crop_watermark)
         image_paths[img_key] = out_path
         print(f"[image_generator] Guardada {img_key} en {out_path} (1080x1920)")
 
