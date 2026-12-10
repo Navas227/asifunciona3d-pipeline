@@ -1,7 +1,9 @@
 import base64
 from io import BytesIO
+import json
 import os
 import re
+import subprocess
 import time
 from typing import Optional
 from urllib.parse import quote
@@ -12,38 +14,30 @@ import requests
 TARGET_SIZE = (1080, 1920)
 POLLINATIONS_COOLDOWN_S = 47
 
-CF_MODELS = (
-    "@cf/black-forest-labs/flux-2-dev",
-    "@cf/black-forest-labs/flux-1-schnell",
-)
-
-STYLE_PREFIX = (
-    "Single centered vertical 3D studio product render, one complete object cut open longitudinally "
-    "to reveal internal engineering parts, "
-)
+STYLE_PREFIX = "Single centered vertical 3D product render of "
 
 STYLE_SUFFIX = (
-    ", bright clean studio rim lighting, brushed steel, machined brass and copper materials, "
-    "isolated on solid pitch black #000000 background, Octane Render, Cinema 4D, "
-    "hyperrealistic 8k industrial photography, single centered object, no split screen"
+    " cut in half longitudinally, 3D hyperrealistic cross-section cutaway, "
+    "isolated on pure pitch black #000000 background, Octane Render, Cinema 4D, "
+    "bright volumetric studio rim lighting, glowing cyan and copper internal mechanical components, "
+    "ultra sharp 8k industrial design render, single centered object"
 )
 
 
 def _enrich_prompt(raw_prompt: str) -> str:
-    """Enforce single centered 3D longitudinal cross-section style without split-screen artifacts."""
+    """Enforce the exact bright Octane/Cinema4D longitudinal cutaway style of prueba_flux2."""
     clean = " ".join(raw_prompt.strip().split())
     clean = re.sub(r"#[0-9A-Fa-f]{6}\b", "", clean)
     clean = re.sub(
-        r"\b(no text|no letters|no watermark|without text|vertical 9:16|unreal engine|split)\b",
+        r"\b(no text|no letters|no watermark|without text|vertical 9:16|unreal engine|split|car interior|steering wheel)\b",
         "",
         clean,
         flags=re.IGNORECASE,
     )
     clean = re.sub(r"\s{2,}", " ", clean).strip(" ,.")
-    # Keep core subject concise so FLUX-2 focuses 100% on the mechanical object
     words = clean.split()
-    if len(words) > 42:
-        clean = " ".join(words[:42]).rstrip(" ,.")
+    if len(words) > 28:
+        clean = " ".join(words[:28]).rstrip(" ,.")
 
     return f"{STYLE_PREFIX}{clean}{STYLE_SUFFIX}"
 
@@ -60,64 +54,87 @@ def _save_vertical_png(image_bytes: bytes, output_path: str, crop_bottom_px: int
     return output_path
 
 
+def _generate_with_flux2_curl(
+    styled_prompt: str,
+    account_id: str,
+    api_token: str,
+    seed: int,
+) -> bytes:
+    """Call Cloudflare @cf/black-forest-labs/flux-2-dev via native curl -F (exact multipart format)."""
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/black-forest-labs/flux-2-dev"
+    cmd = [
+        "curl",
+        "-sS",
+        "-X",
+        "POST",
+        url,
+        "-H",
+        f"Authorization: Bearer {api_token}",
+        "-F",
+        f"prompt={styled_prompt}",
+        "-F",
+        "width=768",
+        "-F",
+        "height=1344",
+        "-F",
+        "steps=20",
+        "-F",
+        f"seed={seed}",
+    ]
+    last_error: Optional[Exception] = None
+    for attempt in range(3):
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=150)
+        if proc.returncode == 0 and proc.stdout.strip():
+            try:
+                data = json.loads(proc.stdout)
+                if data.get("success") and data.get("result", {}).get("image"):
+                    return base64.b64decode(data["result"]["image"])
+                last_error = RuntimeError(f"flux-2-dev respuesta inválida: {proc.stdout[:260]}")
+            except json.JSONDecodeError as exc:
+                last_error = RuntimeError(f"flux-2-dev JSON inválido ({exc}): {proc.stdout[:220]}")
+        else:
+            last_error = RuntimeError(f"curl exit {proc.returncode}: {proc.stderr[:220]}")
+        time.sleep(4 * (attempt + 1))
+
+    raise RuntimeError(str(last_error))
+
+
+def _generate_with_flux1_schnell(
+    styled_prompt: str,
+    account_id: str,
+    api_token: str,
+) -> bytes:
+    """Fallback Cloudflare model @cf/black-forest-labs/flux-1-schnell (accepts only prompt & num_steps)."""
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/black-forest-labs/flux-1-schnell"
+    headers = {
+        "Authorization": f"Bearer {api_token}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "prompt": f"Vertical 9:16 portrait composition, {styled_prompt}",
+        "num_steps": 8,
+    }
+    response = requests.post(url, headers=headers, json=payload, timeout=120)
+    if response.status_code == 200:
+        data = response.json()
+        b64_img = data.get("result", {}).get("image")
+        if b64_img:
+            return base64.b64decode(b64_img)
+    raise RuntimeError(f"flux-1-schnell ({response.status_code}): {response.text[:240]}")
+
+
 def _generate_with_cloudflare(
     prompt: str,
     account_id: str,
     api_token: str,
     seed: int = 42,
 ) -> bytes:
-    """Generate clean 768x1344 FLUX image via Cloudflare Workers AI Free Tier."""
-    headers = {"Authorization": f"Bearer {api_token}"}
     styled_prompt = _enrich_prompt(prompt)
-
-    last_error: Optional[Exception] = None
-    for model_id in CF_MODELS:
-        url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model_id}"
-        is_flux2 = "flux-2" in model_id
-
-        for attempt in range(3):
-            try:
-                if is_flux2:
-                    multipart_fields = {
-                        "prompt": (None, styled_prompt),
-                        "width": (None, "768"),
-                        "height": (None, "1344"),
-                        "steps": (None, "24"),
-                        "seed": (None, str(seed)),
-                    }
-                    response = requests.post(url, headers=headers, files=multipart_fields, timeout=120)
-                else:
-                    json_headers = {**headers, "Content-Type": "application/json"}
-                    payload = {
-                        "prompt": styled_prompt,
-                        "width": 768,
-                        "height": 1344,
-                        "steps": 8,
-                        "seed": seed,
-                    }
-                    response = requests.post(url, headers=json_headers, json=payload, timeout=120)
-
-                if response.status_code == 200:
-                    data = response.json()
-                    b64_img = data.get("result", {}).get("image")
-                    if b64_img:
-                        return base64.b64decode(b64_img)
-                    last_error = RuntimeError(f"Cloudflare {model_id} sin imagen: {str(data)[:220]}")
-                else:
-                    last_error = RuntimeError(
-                        f"Cloudflare {model_id} ({response.status_code}): {response.text[:240]}"
-                    )
-                    if response.status_code in (400, 404):
-                        break
-                    if response.status_code in (429, 500, 502, 503):
-                        time.sleep(6 * (attempt + 1))
-                        continue
-                    break
-            except requests.RequestException as exc:
-                last_error = exc
-                time.sleep(5)
-
-    raise RuntimeError(f"Cloudflare Workers AI falló: {last_error}")
+    try:
+        return _generate_with_flux2_curl(styled_prompt, account_id, api_token, seed)
+    except Exception as flux2_err:
+        print(f"[image_generator] flux-2-dev aviso ({flux2_err}), probando flux-1-schnell...")
+        return _generate_with_flux1_schnell(styled_prompt, account_id, api_token)
 
 
 def _extract_retry_seconds(text: str, default: int = 48) -> int:
@@ -193,6 +210,7 @@ def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
         if image_bytes is None:
             if step > 1:
                 time.sleep(POLLINATIONS_COOLDOWN_S)
+            print(f"[image_generator] Generando {img_key}/{len(prompt_keys)} con Pollinations sin marca...")
             image_bytes = _generate_with_pollinations_clean(plan[p_key], seed=video_seed)
             crop_watermark = 64
 
