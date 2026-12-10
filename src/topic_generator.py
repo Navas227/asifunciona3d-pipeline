@@ -57,8 +57,9 @@ REGLAS PARA HUD Y ANIMACIONES (scenes, 7 elementos):
 - Usa `particles="sparks"` cuando haya fricción, chispa o explosión, `particles="rise"` cuando suba presión/gas/calor, y `particles="swirl"` para flujo de aire o energía.
 
 REGLAS PARA PROMPTS DE IMAGEN (prompt_img_1 a prompt_img_7, EN INGLÉS):
-- Todos deben describir el MISMO objeto exacto cortado longitudinalmente por la mitad en vista macro de estudio sobre fondo negro puro (#000000), manteniendo exactamente la misma posición vertical centrada, pero mostrando la evolución física fase por fase (reposo -> activación -> presión/ignición -> mecanismo crítico -> liberación -> resultado -> vista completa).
-- Estilo fotorrealista de ingeniería real: acero mecanizado CNC, latón cepillado, cobre real, chispas físicas o flujo de aire sutil, iluminación dramática de estudio. Evita aspecto de juguete o neón excesivo."""
+- Cada prompt debe tener 25-35 palabras máximo y describir EXCLUSIVAMENTE el objeto mecánico completo visto desde fuera con una sección longitudinal abierta dejando ver sus piezas internas, bien iluminado y centrado en vertical sobre fondo negro puro.
+- PROHIBIDO incluir personas, cuerpos humanos, maniquíes, robots, coches enteros o fondos grises/paredes: siempre debe ser únicamente el dispositivo/mecanismo flotando en el centro sobre negro puro.
+- Las 7 imágenes deben describir exactamente el MISMO objeto desde el mismo ángulo frontal/isométrico, cambiando solo el estado interno paso a paso (reposo -> disparo -> reacción -> flujo -> apertura -> estado final -> vista completa)."""
 
 
 def _load_history(history_path: str) -> list[str]:
