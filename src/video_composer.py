@@ -38,6 +38,7 @@ FPS = 30
 LOOP_CROSSFADE_S = 0.45
 LOOP_MARGIN_S = 0.15
 CUT_TRANSITION_S = 0.22
+HOOK_PUNCH_S = 0.36
 
 
 def _resolve_image_path(
@@ -134,6 +135,30 @@ def _fallback_timings_from_subtitle(subtitle: str, duration: float) -> list[dict
     ]
 
 
+def _resolve_motion_profile(scene: dict, idx: int) -> tuple[float, float, int, float, bool]:
+    """Map semantic motion presets ('punch_in', 'shake_hit', 'zoom_out', 'pan_up') to camera params."""
+    motion = str(scene.get("motion", "zoom_in")).strip().lower()
+    is_punch = motion == "punch_in" or idx == 0
+
+    shake_amp = int(scene.get("shake_amp", 0) or 0)
+    shake_dur = float(scene.get("shake_dur", 0.0) or 0.0)
+    if motion == "shake_hit" and shake_amp <= 0:
+        shake_amp = 18
+        shake_dur = 0.38
+
+    if motion == "zoom_out":
+        z0 = float(scene.get("zoom_start", 1.22))
+        z1 = float(scene.get("zoom_end", 1.05))
+    elif motion == "shake_hit":
+        z0 = float(scene.get("zoom_start", 1.08))
+        z1 = float(scene.get("zoom_end", 1.24))
+    else:
+        z0 = float(scene.get("zoom_start", 1.04))
+        z1 = float(scene.get("zoom_end", 1.19))
+
+    return max(1.02, z0), max(1.02, z1), shake_amp, shake_dur, is_punch
+
+
 def compose_short(
     plan: dict,
     output_path: str,
@@ -152,7 +177,7 @@ def compose_short(
         loaded_images.append(_load_vertical_rgb(img_path))
 
     first_image = loaded_images[0]
-    first_zoom_start = max(1.02, float(scenes[0].get("zoom_start", 1.02)))
+    first_zoom_start, _, _, _, _ = _resolve_motion_profile(scenes[0], 0)
     first_loop_target = _camera_transform(first_image, first_zoom_start)
 
     scene_clips: list[VideoClip] = []
@@ -185,31 +210,43 @@ def compose_short(
                 n_clip = AudioFileClip(mp3_path).set_start(current_time)
                 narration_clips.append(n_clip)
 
-            # Sound design cues
-            if idx > 0:
-                sfx_events.append(("whoosh", max(0.0, current_time - 0.14), 0.52))
-            shake_amp = int(scene.get("shake_amp", 0) or 0)
-            shake_dur = float(scene.get("shake_dur", 0.0) or 0.0)
-            if shake_amp > 0:
-                sfx_events.append(("clack", current_time + 0.02, 0.72))
-            else:
-                sfx_events.append(("clack", current_time + 0.04, 0.34))
-            if scene.get("particles") in ("rise", "sparks"):
-                sfx_events.append(("hiss", current_time + 0.18, 0.32))
+            zoom_start, zoom_end, shake_amp, shake_dur, is_punch = _resolve_motion_profile(scene, idx)
+            motion_mode = str(scene.get("motion", "zoom_in")).strip().lower()
 
-            focus_xy = (int(scene.get("focus_x", 540)), int(scene.get("focus_y", 920)))
+            # Sound design cues synchronized with camera motion
+            if idx == 0:
+                sfx_events.append(("whoosh", 0.0, 0.65))
+                sfx_events.append(("clack", 0.14, 0.58))
+            else:
+                sfx_events.append(("whoosh", max(0.0, current_time - 0.14), 0.54))
+
+            if shake_amp > 0:
+                sfx_events.append(("clack", current_time + 0.02, 0.80))
+            elif idx > 0:
+                sfx_events.append(("clack", current_time + 0.04, 0.36))
+
+            if scene.get("particles") in ("rise", "sparks"):
+                sfx_events.append(("hiss", current_time + 0.16, 0.36))
+
+            # Clamp focus point to central mechanism zone so pointer never aims at empty borders
+            raw_fx = int(scene.get("focus_x", 540))
+            raw_fy = int(scene.get("focus_y", 920))
+            focus_xy = (
+                max(360, min(720, raw_fx)),
+                max(680, min(1120, raw_fy)),
+            )
+
             accent = scene.get("accent", "cyan")
             particles_mode = scene.get("particles", "none")
-            show_ring = idx > 0 and not is_last
+            show_ring = (idx > 0 and not is_last) or bool(scene.get("pointer_label"))
 
             subtitle_chunks = group_word_chunks(word_timings)
 
-            zoom_start = max(1.02, float(scene.get("zoom_start", 1.03)))
-            zoom_end = max(1.04, float(scene.get("zoom_end", 1.18)))
-
-            # Camera tracks smoothly toward the mechanism's focus point
-            target_pan_x = (focus_xy[0] - WIDTH * 0.5) * 0.45
-            target_pan_y = (focus_xy[1] - HEIGHT * 0.5) * 0.45
+            # Camera tracks smoothly toward the mechanism's focus point (or sweeps upward on pan_up)
+            target_pan_x = (focus_xy[0] - WIDTH * 0.5) * 0.42
+            target_pan_y = (focus_xy[1] - HEIGHT * 0.5) * 0.42
+            if motion_mode == "pan_up":
+                target_pan_y -= 65.0
 
             def make_scene_frame_fn(
                 bg_img: Image.Image = base_img,
@@ -220,6 +257,7 @@ def compose_short(
                 t_py: float = target_pan_y,
                 s_amp: int = shake_amp,
                 s_dur: float = shake_dur,
+                punch_entry: bool = is_punch,
                 sc_title: str = scene.get("title", ""),
                 sc_kicker: str = scene.get("kicker", ""),
                 sc_badge: str = scene.get("badge", ""),
@@ -234,33 +272,34 @@ def compose_short(
             ):
                 def make_frame(t: float) -> np.ndarray:
                     progress = min(max(t / max(dur, 1e-6), 0.0), 1.0)
-                    # Smooth ease-in-out curve for camera motion
                     eased = progress * progress * (3.0 - 2.0 * progress)
 
-                    # Subtle whip-zoom settle at start of cuts (0.0s -> 0.22s)
-                    whip_boost = 0.0
-                    if has_entry_flash and t < CUT_TRANSITION_S:
+                    # Dopamine hook punch-in (0.0s -> 0.36s) or whip-zoom cut settle
+                    entry_boost = 0.0
+                    if punch_entry and t < HOOK_PUNCH_S:
+                        p = 1.0 - (t / HOOK_PUNCH_S)
+                        entry_boost = 0.20 * (p * p * p)
+                    elif has_entry_flash and t < CUT_TRANSITION_S:
                         whip_p = 1.0 - (t / CUT_TRANSITION_S)
-                        whip_boost = 0.09 * (whip_p * whip_p)
+                        entry_boost = 0.10 * (whip_p * whip_p)
 
-                    zoom = z0 + (z1 - z0) * eased + whip_boost
+                    zoom = z0 + (z1 - z0) * eased + entry_boost
 
-                    # Smooth camera pan toward target + micro handheld float
-                    float_x = math.sin(t * 1.9) * 4.0
-                    float_y = math.cos(t * 1.5) * 4.0
+                    float_x = math.sin(t * 2.1) * 4.5
+                    float_y = math.cos(t * 1.7) * 4.5
                     pan_x = t_px * eased + float_x
                     pan_y = t_py * eased + float_y
 
                     if s_amp > 0 and s_dur > 0.0 and t < s_dur:
-                        decay = 1.0 - (t / s_dur)
-                        pan_x += s_amp * decay * math.sin(t * 47.0)
-                        pan_y += s_amp * decay * math.cos(t * 59.0)
+                        decay = (1.0 - (t / s_dur)) ** 1.5
+                        pan_x += s_amp * decay * math.sin(t * 54.0)
+                        pan_y += s_amp * decay * math.cos(t * 67.0)
 
                     frame_rgb = _camera_transform(bg_img, zoom, pan_x=pan_x, pan_y=pan_y)
 
                     # Brief cinematic exposure flash on scene cut
                     if has_entry_flash and t < 0.14:
-                        flash_factor = 1.0 + 0.32 * (1.0 - t / 0.14)
+                        flash_factor = 1.0 + 0.34 * (1.0 - t / 0.14)
                         frame_rgb = ImageEnhance.Brightness(frame_rgb).enhance(flash_factor)
 
                     hud_opacity = 1.0
@@ -273,7 +312,6 @@ def compose_short(
 
                     frame_rgba = frame_rgb.convert("RGBA")
 
-                    # Full per-frame animated HUD + particles + rotating target reticle
                     hud_fx_layer = render_animated_hud_and_fx(
                         t=t,
                         dur=dur,
