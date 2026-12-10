@@ -15,8 +15,8 @@ class SceneSpec(BaseModel):
     kicker: str = Field(description="Etiqueta técnica superior (ej: 'FASE 01 · IMPACTO', 'PRESIÓN INTERNA')")
     badge: str = Field(description="Dato numérico o pieza clave (ej: '1.200 BARES', 'AGUJA INERCIAL')")
     pointer_label: str = Field(default="", description="Señalizador de pieza exacta en pantalla (ej: 'MUESCA DE DISPARO' o vacío)")
-    focus_x: int = Field(default=540, description="Coordenada X sobre el mecanismo central (entre 420 y 660)")
-    focus_y: int = Field(default=920, description="Coordenada Y sobre el mecanismo central (entre 720 y 1080)")
+    focus_x: int = Field(default=540, description="Coordenada X sobre el mecanismo central (entre 510 y 570)")
+    focus_y: int = Field(default=920, description="Coordenada Y sobre el mecanismo central (entre 820 y 1020)")
     accent: str = Field(default="cyan", description="Color de acento: 'cyan', 'red' o 'gold'")
     particles: str = Field(default="none", description="Partículas: 'none', 'rise', 'sparks' o 'swirl'")
     motion: str = Field(default="zoom_in", description="Movimiento de cámara: 'punch_in', 'zoom_in', 'zoom_out', 'pan_up' o 'shake_hit'")
@@ -45,22 +45,20 @@ SYSTEM_PROMPT = """Eres el director creativo y guionista jefe del canal viral de
 Tu misión es generar el plan completo para un YouTube Short de 28-32 segundos con máxima retención y dopamina visual.
 
 REGLAS DE TEMÁTICA Y GANCHO (CRÍTICAS):
-1. Elige EXCLUSIVAMENTE un dispositivo mecánico, electrónico o balístico compacto con engranajes, pistones, muelles, bobinas o válvulas metálicas (ej: cómo una bala sale del cañón, cómo un reloj mecánico late sin pilas, cómo una cerradura de tambor bloquea una llave falsa, cómo un motor a reacción comprime aire, cómo funciona un disco duro por dentro, cómo un encendedor Piezo crea una chispa de 800 voltios, cómo funciona una granada de fragmentación).
-   PROHIBIDO elegir airbags, coches, ropa, neumáticos o tejidos oscuros.
-2. La frase 1 (hook_sentence) debe enganchar en 2 segundos con un dato extremo, peligro físico o pregunta imposible de ignorar. PROHIBIDO empezar con "Si giras esto..." o frases aburridas.
-3. Exactamente 7 frases en narration_sentences (10-14 palabras cada una), narradas en español neutro directo, ritmo rápido, explicando paso a paso qué ocurre por dentro. La frase 1 de narration_sentences debe coincidir con hook_sentence y la frase 7 debe terminar abierta para enlazar en bucle perfecto con la frase 1.
+1. Elige EXCLUSIVAMENTE un objeto mecánico o electrónico compacto y simétrico con interior rico en engranajes, pistones, bobinas, lentes o válvulas (ej: turbina de avión a reacción, motor V8 monocilíndrico, objetivo de cámara réflex, reloj mecánico automático, cartucho de bala calibre 50, cerradura cilíndrica de seguridad, disco duro magnético, granada de fragmentación).
+   PROHIBIDO elegir objetos muy finos como mecheros, cables sueltos, ropa, coches enteros, airbags o tejidos.
+2. La frase 1 (hook_sentence) debe enganchar en 2 segundos con un dato extremo o peligro físico. PROHIBIDO empezar con "Si giras esto...".
+3. Exactamente 7 frases en narration_sentences (10-14 palabras cada una), narradas en español neutro directo. La frase 1 debe coincidir con hook_sentence y la frase 7 debe terminar abierta para enlazar en bucle perfecto con la frase 1.
 
 REGLAS PARA HUD Y ANIMACIONES (scenes, 7 elementos):
-- PROHIBIDO usar títulos genéricos como "1. EL FALLO OCULTO", "2. LA PIEZA CLAVE", "3. EL MECANISMO" o "4. RESULTADO PERFECTO".
-- Cada título, kicker y badge debe nombrar PIEZAS REALES o DATOS FÍSICOS CONCRETOS del objeto (ej: title="CÁPSULA DE GAS", kicker="DETONACIÓN · 0.03S", badge="300 KM/H").
-- Pon `pointer_label` en 4 o 5 de las 7 escenas señalando la pieza protagonista de ese segundo, con `focus_x` entre 440 y 640 y `focus_y` entre 760 y 1040 (siempre dentro del objeto central, NUNCA en los bordes).
-- Usa `motion="punch_in"` en la escena 1 (golpe de zoom inicial de dopamina) y `motion="shake_hit"` en las escenas de impacto, chispa o disparo (ej. escenas 3 y 6).
+- PROHIBIDO usar títulos genéricos como "1. EL FALLO OCULTO" o "2. LA PIEZA CLAVE". Nombra PIEZAS REALES o DATOS FÍSICOS CONCRETOS.
+- Pon `pointer_label` en 4 o 5 escenas con `focus_x` entre 510 y 570 (centro horizontal exacto donde está el corte) y `focus_y` entre 820 y 1020.
+- Usa `motion="punch_in"` en la escena 1 y `motion="shake_hit"` en las escenas de impacto, ignición o disparo (escenas 3 y 6).
 - Usa `particles="sparks"` cuando haya fricción, chispa o explosión, `particles="rise"` cuando suba presión/gas/calor, y `particles="swirl"` para flujo de aire o energía.
 
 REGLAS PARA PROMPTS DE IMAGEN (prompt_img_1 a prompt_img_7, EN INGLÉS):
-- Cada prompt debe tener 15-22 palabras máximo y describir EXCLUSIVAMENTE el objeto metálico/electrónico completo visto desde fuera con una sección longitudinal abierta dejando ver sus piezas internas iluminadas, centrado en vertical sobre fondo negro puro.
-- PROHIBIDO incluir personas, cuerpos humanos, maniquíes, robots, coches enteros o fondos grises/paredes: siempre debe ser únicamente el dispositivo/mecanismo flotando en el centro sobre negro puro.
-- Las 7 imágenes deben describir exactamente el MISMO objeto desde el mismo ángulo frontal/isométrico, cambiando solo el estado interno paso a paso (reposo -> disparo -> reacción -> flujo -> apertura -> estado final -> vista completa)."""
+- Cada prompt debe tener SOLO 12 a 16 palabras describiendo el objeto mecánico grande en el centro exacto y sus piezas internas activas (ejemplo exacto de estilo: "Jet turbine engine with spinning compressor blades and glowing combustion chamber").
+- Las 7 imágenes deben describir exactamente el MISMO objeto en el centro, cambiando solo la fase interna paso a paso."""
 
 
 def _load_history(history_path: str) -> list[str]:
@@ -142,20 +140,23 @@ def generate_daily_plan(
     if not key:
         raise EnvironmentError("Falta GEMINI_API_KEY.")
 
-    client = genai.Client(api_key=key)
+    client = genai.Client(api_key=key, http_options={"api_version": "v1beta"})
     past_topics = _load_history(resolved_history)
     avoid_str = ", ".join(past_topics[-40:]) if past_topics else "ninguno todavía"
 
-    user_prompt = (
+    task_line = (
+        f"Tema obligatorio para hoy: {forced_topic}.\n"
+        if forced_topic
+        else "Inventa un tema nuevo de ingeniería extrema, balística, relojería, electrónica o mecánica compacta con enorme impacto visual.\n"
+    )
+    full_prompt = (
+        f"{SYSTEM_PROMPT}\n\n"
         f"Fecha actual: {datetime.now(timezone.utc).strftime('%Y-%m-%d')}.\n"
         f"Temas ya publicados (NO repetir): {avoid_str}.\n"
+        f"{task_line}"
     )
-    if forced_topic:
-        user_prompt += f"Tema obligatorio para hoy: {forced_topic}.\n"
-    else:
-        user_prompt += "Inventa un tema nuevo de ingeniería extrema, balística, relojería, electrónica o mecánica compacta con enorme impacto visual.\n"
 
-    models_to_try = ("gemini-2.5-flash", "gemini-3.8-flash", "gemini-2.5-flash-lite")
+    models_to_try = ("gemini-2.5-flash", "gemini-3.8-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro")
     last_err: Optional[Exception] = None
 
     for model_name in models_to_try:
@@ -164,9 +165,8 @@ def generate_daily_plan(
                 print(f"[topic_generator] Solicitando guion de alto impacto con {model_name} (intento {attempt + 1}/3)...")
                 response = client.models.generate_content(
                     model=model_name,
-                    contents=user_prompt,
+                    contents=full_prompt,
                     config=types.GenerateContentConfig(
-                        system_instruction=SYSTEM_PROMPT,
                         response_mime_type="application/json",
                         response_schema=DailyVideoPlan,
                         temperature=0.85,
@@ -187,6 +187,6 @@ def generate_daily_plan(
                 print(f"[topic_generator] Error en {model_name}: {exc}")
                 if "404" in err_str or "NOT_FOUND" in err_str:
                     break
-                time.sleep(8 * (attempt + 1))
+                time.sleep(6 * (attempt + 1))
 
     raise RuntimeError(f"No se pudo generar el plan con Gemini: {last_err}")
