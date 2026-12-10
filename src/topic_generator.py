@@ -58,7 +58,7 @@ REGLAS PARA HUD Y ANIMACIONES (scenes, 7 elementos):
 - Usa `particles="sparks"` cuando haya fricción, chispa o explosión, `particles="rise"` cuando suba presión/gas/calor, y `particles="swirl"` para flujo de aire o energía.
 
 REGLAS PARA PROMPTS DE IMAGEN (prompt_img_1 a prompt_img_7, EN INGLÉS):
-- Cada prompt debe tener 25-35 palabras máximo y describir EXCLUSIVAMENTE el objeto mecánico completo visto desde fuera con una sección longitudinal abierta dejando ver sus piezas internas, bien iluminado y centrado en vertical sobre fondo negro puro.
+- Cada prompt debe tener 15-22 palabras máximo y describir EXCLUSIVAMENTE el objeto metálico/electrónico completo visto desde fuera con una sección longitudinal abierta dejando ver sus piezas internas iluminadas, centrado en vertical sobre fondo negro puro.
 - PROHIBIDO incluir personas, cuerpos humanos, maniquíes, robots, coches enteros o fondos grises/paredes: siempre debe ser únicamente el dispositivo/mecanismo flotando en el centro sobre negro puro.
 - Las 7 imágenes deben describir exactamente el MISMO objeto desde el mismo ángulo frontal/isométrico, cambiando solo el estado interno paso a paso (reposo -> disparo -> reacción -> flujo -> apertura -> estado final -> vista completa)."""
 
@@ -153,9 +153,9 @@ def generate_daily_plan(
     if forced_topic:
         user_prompt += f"Tema obligatorio para hoy: {forced_topic}.\n"
     else:
-        user_prompt += "Inventa un tema nuevo de ingeniería extrema, balística, automoción, relojería o física cotidiana con enorme impacto visual.\n"
+        user_prompt += "Inventa un tema nuevo de ingeniería extrema, balística, relojería, electrónica o mecánica compacta con enorme impacto visual.\n"
 
-    models_to_try = ("gemini-2.5-flash", "gemini-2.0-flash")
+    models_to_try = ("gemini-2.5-flash", "gemini-3.8-flash", "gemini-2.5-flash-lite")
     last_err: Optional[Exception] = None
 
     for model_name in models_to_try:
@@ -183,7 +183,10 @@ def generate_daily_plan(
                 return plan_dict
             except Exception as exc:
                 last_err = exc
+                err_str = str(exc)
                 print(f"[topic_generator] Error en {model_name}: {exc}")
-                time.sleep(3 * (attempt + 1))
+                if "404" in err_str or "NOT_FOUND" in err_str:
+                    break
+                time.sleep(8 * (attempt + 1))
 
     raise RuntimeError(f"No se pudo generar el plan con Gemini: {last_err}")
