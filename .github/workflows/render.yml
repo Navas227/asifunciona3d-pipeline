@@ -72,3 +72,4 @@ jobs:
           name: short-renderizado
           path: output/*.mp4
           retention-days: 7
+
