@@ -1,6 +1,7 @@
 ﻿from datetime import datetime, timedelta, timezone
 import json
 import os
+import re
 from typing import Optional
 
 from google.auth.transport.requests import Request
@@ -9,6 +10,7 @@ from googleapiclient.discovery import build
 
 SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube.readonly",
     "https://www.googleapis.com/auth/yt-analytics.readonly",
 ]
 
@@ -24,6 +26,12 @@ def load_published_records(records_path: str = "data/published_shorts.json") -> 
     except (OSError, json.JSONDecodeError):
         pass
     return []
+
+
+def _save_published_records(records: list[dict], records_path: str = "data/published_shorts.json") -> None:
+    os.makedirs(os.path.dirname(records_path) or ".", exist_ok=True)
+    with open(records_path, "w", encoding="utf-8") as f:
+        json.dump(records[-150:], f, indent=2, ensure_ascii=False)
 
 
 def record_published_short(
@@ -46,12 +54,10 @@ def record_published_short(
             "hook_sentence": plan.get("hook_sentence", ""),
         }
     )
-    os.makedirs(os.path.dirname(records_path) or ".", exist_ok=True)
-    with open(records_path, "w", encoding="utf-8") as f:
-        json.dump(records[-150:], f, indent=2, ensure_ascii=False)
+    _save_published_records(records, records_path)
 
 
-def _get_analytics_service():
+def _build_credentials() -> Optional[Credentials]:
     refresh_token = os.environ.get("YT_REFRESH_TOKEN", "").strip()
     client_id = os.environ.get("YT_CLIENT_ID", "").strip()
     client_secret = os.environ.get("YT_CLIENT_SECRET", "").strip()
@@ -67,15 +73,77 @@ def _get_analytics_service():
         scopes=SCOPES,
     )
     creds.refresh(Request())
-    return build("youtubeAnalytics", "v2", credentials=creds, cache_discovery=False)
+    return creds
+
+
+def backfill_existing_channel_videos(
+    creds: Credentials,
+    records_path: str = "data/published_shorts.json",
+    max_videos: int = 25,
+) -> list[dict]:
+    """Import already-uploaded videos from the user's YouTube channel into published_shorts.json."""
+    records = load_published_records(records_path)
+    known_ids = {r.get("video_id") for r in records if r.get("video_id")}
+
+    try:
+        youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
+        ch_resp = youtube.channels().list(part="contentDetails", mine=True).execute()
+        items = ch_resp.get("items") or []
+        if not items:
+            return records
+
+        uploads_playlist_id = items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+        pl_resp = (
+            youtube.playlistItems()
+            .list(part="snippet,contentDetails", playlistId=uploads_playlist_id, maxResults=max_videos)
+            .execute()
+        )
+
+        added = 0
+        for item in reversed(pl_resp.get("items") or []):
+            vid = item.get("contentDetails", {}).get("videoId") or item.get("snippet", {}).get("resourceId", {}).get("videoId")
+            if not vid or vid in known_ids:
+                continue
+
+            snippet = item.get("snippet") or {}
+            title = (snippet.get("title") or "").strip()
+            clean_topic = re.sub(r"#\w+", "", title).strip() or title
+            desc = (snippet.get("description") or "").strip()
+            first_line = next((line.strip() for line in desc.splitlines() if line.strip() and not line.strip().startswith("#")), "")
+            pub_at = snippet.get("publishedAt") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            records.append(
+                {
+                    "video_id": vid,
+                    "published_at": pub_at,
+                    "topic_name": clean_topic,
+                    "slug": "",
+                    "youtube_title": title,
+                    "hook_sentence": first_line or clean_topic,
+                }
+            )
+            known_ids.add(vid)
+            added += 1
+
+        if added > 0:
+            _save_published_records(records, records_path)
+            print(f"[analytics_learner] Importados {added} vídeos previos del canal para analizar su rendimiento.")
+    except Exception as exc:
+        print(f"[analytics_learner] Aviso: no se pudieron importar vídeos previos del canal ({exc}).")
+
+    return records
 
 
 def refresh_analytics_insights(
     records_path: str = "data/published_shorts.json",
     insights_path: str = "data/analytics_insights.json",
 ) -> Optional[dict]:
-    """Fetch YouTube Analytics retention & swipe-away metrics for published Shorts."""
-    records = load_published_records(records_path)
+    """Fetch YouTube Analytics retention & swipe-away metrics for existing and new Shorts."""
+    creds = _build_credentials()
+    if creds is None:
+        return None
+
+    records = backfill_existing_channel_videos(creds, records_path=records_path)
     if not records:
         return None
 
@@ -85,7 +153,7 @@ def refresh_analytics_insights(
     for rec in records:
         pub_str = rec.get("published_at", "")
         try:
-            pub_dt = datetime.strptime(pub_str, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            pub_dt = datetime.fromisoformat(pub_str.replace("Z", "+00:00"))
             if pub_dt <= cutoff:
                 eligible.append(rec)
         except ValueError:
@@ -96,12 +164,9 @@ def refresh_analytics_insights(
         return None
 
     try:
-        yt_analytics = _get_analytics_service()
-        if yt_analytics is None:
-            return None
-
+        yt_analytics = build("youtubeAnalytics", "v2", credentials=creds, cache_discovery=False)
         video_ids = ",".join(r["video_id"] for r in recent_records if r.get("video_id"))
-        start_date = (now - timedelta(days=90)).strftime("%Y-%m-%d")
+        start_date = (now - timedelta(days=180)).strftime("%Y-%m-%d")
         end_date = now.strftime("%Y-%m-%d")
 
         response = (
@@ -139,7 +204,6 @@ def refresh_analytics_insights(
             continue
 
         stayed_rate = round((engaged_views / views) * 100.0, 1) if views > 0 else 0.0
-        # Puntuación compuesta: retención media + % que no desliza + interacción
         engagement_bonus = ((likes + shares * 2) / max(views, 1)) * 100.0
         score = round(avg_pct * 0.55 + stayed_rate * 0.40 + engagement_bonus * 0.5, 2)
 
@@ -179,7 +243,7 @@ def refresh_analytics_insights(
         json.dump(insights, f, indent=2, ensure_ascii=False)
 
     print(
-        f"[analytics_learner] Analizados {len(analyzed)} Shorts. "
+        f"[analytics_learner] Analizados {len(analyzed)} Shorts (incluyendo previos). "
         f"Mejor retención: '{top_winners[0]['topic_name']}' ({top_winners[0]['avg_retention_pct']}% retención, "
         f"{top_winners[0]['stayed_pct']}% no deslizó)."
     )
@@ -207,7 +271,7 @@ def format_insights_for_prompt(insights_path: str = "data/analytics_insights.jso
     for w in winners:
         lines.append(
             f"  * Tema: '{w['topic_name']}' | No deslizaron: {w['stayed_pct']}% | Retención media: {w['avg_retention_pct']}% "
-            f"| Gancho usado: \"{w['hook_sentence']}\""
+            f"| Gancho/título: \"{w['hook_sentence']}\""
         )
 
     if worst:
@@ -217,7 +281,7 @@ def format_insights_for_prompt(insights_path: str = "data/analytics_insights.jso
         for b in worst:
             lines.append(
                 f"  * Tema: '{b['topic_name']}' | No deslizaron: {b['stayed_pct']}% | Retención media: {b['avg_retention_pct']}% "
-                f"| Gancho usado: \"{b['hook_sentence']}\""
+                f"| Gancho/título: \"{b['hook_sentence']}\""
             )
 
     lines.append(
