@@ -1,5 +1,6 @@
 import asyncio
 import os
+import subprocess
 from typing import Optional
 
 import edge_tts
@@ -58,6 +59,34 @@ def _fallback_word_timings(text: str, duration: float) -> list[dict]:
     return timings
 
 
+def _decode_mp3_via_ffmpeg(mp3_path: str, raw_wav_path: str) -> tuple[int, np.ndarray]:
+    """Decode MP3 to stereo float32 array using ffmpeg + scipy (NumPy 2.x safe)."""
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        mp3_path,
+        "-ar",
+        str(SAMPLE_RATE),
+        "-ac",
+        "2",
+        "-f",
+        "wav",
+        raw_wav_path,
+    ]
+    subprocess.run(cmd, check=True)
+    sr, data = wavfile.read(raw_wav_path)
+    if data.dtype == np.int16:
+        samples = data.astype(np.float32) / 32768.0
+    elif data.dtype == np.int32:
+        samples = data.astype(np.float32) / 2147483648.0
+    else:
+        samples = data.astype(np.float32)
+    return sr, samples
+
+
 def _trim_silence_and_sync(
     mp3_path: str,
     word_timings: list[dict],
@@ -68,13 +97,12 @@ def _trim_silence_and_sync(
     Trim leading and trailing silence from TTS audio and shift word_timings by the exact
     trimmed head offset so subtitles stay locked to speech with zero dead air.
     """
-    wav_path = os.path.splitext(mp3_path)[0] + "_trimmed.wav"
-    clip = AudioFileClip(mp3_path)
-    try:
-        raw_dur = float(clip.duration or 0.0)
-        samples = clip.to_soundarray(fps=SAMPLE_RATE)
-    finally:
-        clip.close()
+    base = os.path.splitext(mp3_path)[0]
+    raw_wav_path = base + "_raw.wav"
+    trimmed_wav_path = base + "_trimmed.wav"
+
+    sr, samples = _decode_mp3_via_ffmpeg(mp3_path, raw_wav_path)
+    raw_dur = len(samples) / float(sr) if len(samples) > 0 else 0.0
 
     if samples.size == 0 or raw_dur <= 0.05:
         return mp3_path, word_timings, raw_dur
@@ -85,18 +113,18 @@ def _trim_silence_and_sync(
 
     active_indices = np.where(mono > thresh)[0]
     if active_indices.size == 0:
-        return mp3_path, word_timings, raw_dur
+        return raw_wav_path, word_timings, raw_dur
 
-    start_idx = max(0, int(active_indices[0]) - int(pad_start_s * SAMPLE_RATE))
-    end_idx = min(len(samples), int(active_indices[-1]) + int(pad_end_s * SAMPLE_RATE))
-    if end_idx <= start_idx + int(0.15 * SAMPLE_RATE):
-        return mp3_path, word_timings, raw_dur
+    start_idx = max(0, int(active_indices[0]) - int(pad_start_s * sr))
+    end_idx = min(len(samples), int(active_indices[-1]) + int(pad_end_s * sr))
+    if end_idx <= start_idx + int(0.15 * sr):
+        return raw_wav_path, word_timings, raw_dur
 
     trimmed_samples = samples[start_idx:end_idx].astype(np.float32)
-    head_cut_s = start_idx / float(SAMPLE_RATE)
-    new_dur = len(trimmed_samples) / float(SAMPLE_RATE)
+    head_cut_s = start_idx / float(sr)
+    new_dur = len(trimmed_samples) / float(sr)
 
-    save_wav(trimmed_samples, wav_path, sr=SAMPLE_RATE)
+    save_wav(trimmed_samples, trimmed_wav_path, sr=sr)
 
     synced_timings: list[dict] = []
     for item in word_timings:
@@ -111,7 +139,7 @@ def _trim_silence_and_sync(
                 }
             )
 
-    return wav_path, synced_timings, new_dur
+    return trimmed_wav_path, synced_timings, new_dur
 
 
 def synthesize_narration(
