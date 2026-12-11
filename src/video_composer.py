@@ -35,10 +35,10 @@ from src.hud_renderer import (
 )
 
 FPS = 30
-LOOP_CROSSFADE_S = 0.45
-LOOP_MARGIN_S = 0.15
-CUT_TRANSITION_S = 0.22
-HOOK_PUNCH_S = 0.36
+LOOP_CROSSFADE_S = 0.35
+LOOP_MARGIN_S = 0.02
+CUT_TRANSITION_S = 0.20
+HOOK_PUNCH_S = 0.34
 
 
 def _resolve_image_path(
@@ -127,7 +127,7 @@ def _fallback_timings_from_subtitle(subtitle: str, duration: float) -> list[dict
     words = [w for w in subtitle.strip().split() if w]
     if not words or duration <= 0:
         return []
-    usable = max(duration - LOOP_MARGIN_S, duration * 0.8)
+    usable = max(duration - LOOP_MARGIN_S, duration * 0.9)
     step = usable / len(words)
     return [
         {"word": w, "start": i * step, "end": (i + 1) * step}
@@ -144,17 +144,17 @@ def _resolve_motion_profile(scene: dict, idx: int) -> tuple[float, float, int, f
     shake_dur = float(scene.get("shake_dur", 0.0) or 0.0)
     if motion == "shake_hit" and shake_amp <= 0:
         shake_amp = 18
-        shake_dur = 0.38
+        shake_dur = 0.36
 
     if motion == "zoom_out":
-        z0 = float(scene.get("zoom_start", 1.22))
-        z1 = float(scene.get("zoom_end", 1.05))
+        z0 = float(scene.get("zoom_start", 1.24))
+        z1 = float(scene.get("zoom_end", 1.06))
     elif motion == "shake_hit":
         z0 = float(scene.get("zoom_start", 1.08))
-        z1 = float(scene.get("zoom_end", 1.24))
+        z1 = float(scene.get("zoom_end", 1.26))
     else:
-        z0 = float(scene.get("zoom_start", 1.04))
-        z1 = float(scene.get("zoom_end", 1.19))
+        z0 = float(scene.get("zoom_start", 1.05))
+        z1 = float(scene.get("zoom_end", 1.21))
 
     return max(1.02, z0), max(1.02, z1), shake_amp, shake_dur, is_punch
 
@@ -192,57 +192,54 @@ def compose_short(
             narration_text = (scene.get("narration") or "").strip()
             subtitle_text = (scene.get("subtitle") or "").strip()
 
-            mp3_path: Optional[str] = None
+            audio_path: Optional[str] = None
             word_timings: list[dict] = []
             tts_dur = float(scene.get("duration", 3.0))
 
             if narration_text:
                 mp3_file = os.path.join(tmp_dir, f"narration_{idx}.mp3")
-                mp3_path, word_timings, tts_dur = synthesize_narration(narration_text, mp3_file)
+                audio_path, word_timings, tts_dur = synthesize_narration(narration_text, mp3_file)
             elif subtitle_text:
                 word_timings = _fallback_timings_from_subtitle(subtitle_text, tts_dur)
 
             do_loop_crossfade = bool(scene.get("loop_crossfade", False)) or is_last
-            min_dur = (LOOP_CROSSFADE_S + LOOP_MARGIN_S) if do_loop_crossfade else 1.1
+            min_dur = (LOOP_CROSSFADE_S + 0.1) if do_loop_crossfade else 0.9
             scene_dur = max(tts_dur + LOOP_MARGIN_S, min_dur)
 
-            if mp3_path:
-                n_clip = AudioFileClip(mp3_path).set_start(current_time)
+            if audio_path:
+                n_clip = AudioFileClip(audio_path).set_start(current_time)
                 narration_clips.append(n_clip)
 
             zoom_start, zoom_end, shake_amp, shake_dur, is_punch = _resolve_motion_profile(scene, idx)
             motion_mode = str(scene.get("motion", "zoom_in")).strip().lower()
 
-            # Sound design cues synchronized with camera motion
             if idx == 0:
-                sfx_events.append(("whoosh", 0.0, 0.65))
-                sfx_events.append(("clack", 0.14, 0.58))
+                sfx_events.append(("whoosh", 0.0, 0.68))
+                sfx_events.append(("clack", 0.12, 0.62))
             else:
-                sfx_events.append(("whoosh", max(0.0, current_time - 0.14), 0.54))
+                sfx_events.append(("whoosh", max(0.0, current_time - 0.12), 0.56))
 
             if shake_amp > 0:
-                sfx_events.append(("clack", current_time + 0.02, 0.80))
+                sfx_events.append(("clack", current_time + 0.02, 0.85))
             elif idx > 0:
-                sfx_events.append(("clack", current_time + 0.04, 0.36))
+                sfx_events.append(("clack", current_time + 0.03, 0.38))
 
             if scene.get("particles") in ("rise", "sparks"):
-                sfx_events.append(("hiss", current_time + 0.16, 0.36))
+                sfx_events.append(("hiss", current_time + 0.14, 0.38))
 
-            # Clamp focus point to central mechanism zone so pointer never aims at empty borders
             raw_fx = int(scene.get("focus_x", 540))
-            raw_fy = int(scene.get("focus_y", 920))
+            raw_fy = int(scene.get("focus_y", 900))
             focus_xy = (
                 max(360, min(720, raw_fx)),
-                max(680, min(1120, raw_fy)),
+                max(660, min(1100, raw_fy)),
             )
 
             accent = scene.get("accent", "cyan")
             particles_mode = scene.get("particles", "none")
             show_ring = (idx > 0 and not is_last) or bool(scene.get("pointer_label"))
 
-            subtitle_chunks = group_word_chunks(word_timings)
+            subtitle_chunks = group_word_chunks(word_timings, max_words_per_chunk=2)
 
-            # Camera tracks smoothly toward the mechanism's focus point (or sweeps upward on pan_up)
             target_pan_x = (focus_xy[0] - WIDTH * 0.5) * 0.42
             target_pan_y = (focus_xy[1] - HEIGHT * 0.5) * 0.42
             if motion_mode == "pan_up":
@@ -274,32 +271,30 @@ def compose_short(
                     progress = min(max(t / max(dur, 1e-6), 0.0), 1.0)
                     eased = progress * progress * (3.0 - 2.0 * progress)
 
-                    # Dopamine hook punch-in (0.0s -> 0.36s) or whip-zoom cut settle
                     entry_boost = 0.0
                     if punch_entry and t < HOOK_PUNCH_S:
                         p = 1.0 - (t / HOOK_PUNCH_S)
-                        entry_boost = 0.20 * (p * p * p)
+                        entry_boost = 0.22 * (p * p * p)
                     elif has_entry_flash and t < CUT_TRANSITION_S:
                         whip_p = 1.0 - (t / CUT_TRANSITION_S)
-                        entry_boost = 0.10 * (whip_p * whip_p)
+                        entry_boost = 0.11 * (whip_p * whip_p)
 
                     zoom = z0 + (z1 - z0) * eased + entry_boost
 
-                    float_x = math.sin(t * 2.1) * 4.5
-                    float_y = math.cos(t * 1.7) * 4.5
+                    float_x = math.sin(t * 2.2) * 4.5
+                    float_y = math.cos(t * 1.8) * 4.5
                     pan_x = t_px * eased + float_x
                     pan_y = t_py * eased + float_y
 
                     if s_amp > 0 and s_dur > 0.0 and t < s_dur:
                         decay = (1.0 - (t / s_dur)) ** 1.5
-                        pan_x += s_amp * decay * math.sin(t * 54.0)
-                        pan_y += s_amp * decay * math.cos(t * 67.0)
+                        pan_x += s_amp * decay * math.sin(t * 56.0)
+                        pan_y += s_amp * decay * math.cos(t * 69.0)
 
                     frame_rgb = _camera_transform(bg_img, zoom, pan_x=pan_x, pan_y=pan_y)
 
-                    # Brief cinematic exposure flash on scene cut
-                    if has_entry_flash and t < 0.14:
-                        flash_factor = 1.0 + 0.34 * (1.0 - t / 0.14)
+                    if has_entry_flash and t < 0.13:
+                        flash_factor = 1.0 + 0.34 * (1.0 - t / 0.13)
                         frame_rgb = ImageEnhance.Brightness(frame_rgb).enhance(flash_factor)
 
                     hud_opacity = 1.0
@@ -345,7 +340,7 @@ def compose_short(
 
         total_duration = current_time
 
-        audio_bed = synth_ambient_drone(total_duration, sr=SAMPLE_RATE) * 0.42
+        audio_bed = synth_ambient_drone(total_duration, sr=SAMPLE_RATE) * 0.44
         clack_wave = synth_clack(sr=SAMPLE_RATE)
         whoosh_wave = synth_whoosh(sr=SAMPLE_RATE)
         hiss_wave = synth_hiss(sr=SAMPLE_RATE)
