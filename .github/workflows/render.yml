@@ -2,10 +2,10 @@
 
 on:
   schedule:
-    # 13:00 hora España (12:00 UTC)
-    - cron: '0 12 * * *'
-    # 20:00 hora España (19:00 UTC)
-    - cron: '0 19 * * *'
+    # 13:17 hora España (12:17 UTC)
+    - cron: '17 12 * * *'
+    # 20:23 hora España (19:23 UTC)
+    - cron: '23 19 * * *'
   workflow_dispatch:
 
 permissions:
