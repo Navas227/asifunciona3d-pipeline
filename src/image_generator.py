@@ -20,14 +20,9 @@ STYLE_SUFFIX = (
     "glowing cyan and copper internal mechanical components, ultra sharp industrial design render"
 )
 
-NVIDIA_FLUX_ENDPOINTS = (
-    "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-dev",
-    "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-schnell",
-)
-
 HF_FLUX_MODELS = (
     "black-forest-labs/FLUX.1-dev",
-    "black-forest-labs/FLUX.1-schnell",
+    "stabilityai/stable-diffusion-3.5-large",
 )
 
 
@@ -112,7 +107,7 @@ def _generate_with_huggingface(
     hf_token: str,
     seed: int,
 ) -> bytes:
-    """Generate vertical render via Hugging Face Router Inference API (FLUX.1-dev / FLUX.1-schnell)."""
+    """Generate vertical render via Hugging Face Router Inference API."""
     headers = {
         "Authorization": f"Bearer {hf_token}",
         "Content-Type": "application/json",
@@ -121,18 +116,17 @@ def _generate_with_huggingface(
 
     for model in HF_FLUX_MODELS:
         url = f"https://router.huggingface.co/hf-inference/models/{model}"
-        is_schnell = "schnell" in model
         payload = {
             "inputs": styled_prompt,
             "parameters": {
                 "width": 768,
                 "height": 1344,
-                "num_inference_steps": 4 if is_schnell else 24,
-                "guidance_scale": 0.0 if is_schnell else 3.5,
+                "num_inference_steps": 24,
+                "guidance_scale": 3.5,
                 "seed": seed,
             },
         }
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 response = requests.post(url, headers=headers, json=payload, timeout=150)
                 if response.status_code == 200 and response.content:
@@ -141,7 +135,7 @@ def _generate_with_huggingface(
                 last_error = RuntimeError(
                     f"HF {model} ({response.status_code}): {response.text[:220]}"
                 )
-                if response.status_code in (401, 402, 403, 404):
+                if response.status_code in (401, 402, 403, 404, 410):
                     break
                 if response.status_code in (429, 500, 502, 503, 504):
                     time.sleep(10 * (attempt + 1))
@@ -149,84 +143,42 @@ def _generate_with_huggingface(
                 break
             except requests.RequestException as exc:
                 last_error = exc
-                time.sleep(6)
+                time.sleep(5)
 
     raise RuntimeError(f"Hugging Face falló: {last_error}")
 
 
-def _generate_with_nvidia_nim(
-    styled_prompt: str,
-    api_key: str,
-    seed: int,
-) -> bytes:
-    """Generate high-detail vertical render via NVIDIA NIM."""
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-    }
-    last_error: Optional[Exception] = None
-
-    for endpoint in NVIDIA_FLUX_ENDPOINTS:
-        is_schnell = "schnell" in endpoint
-        payload = {
-            "prompt": styled_prompt,
-            "mode": "base",
-            "cfg_scale": 0.0 if is_schnell else 3.5,
-            "width": 768,
-            "height": 1344,
-            "seed": seed,
-            "steps": 4 if is_schnell else 28,
-        }
-
-        for attempt in range(3):
-            try:
-                response = requests.post(endpoint, headers=headers, json=payload, timeout=150)
-                if response.status_code == 200:
-                    data = response.json()
-                    artifacts = data.get("artifacts") or []
-                    b64_img = (
-                        artifacts[0].get("base64")
-                        if artifacts
-                        else data.get("image") or data.get("b64_json")
-                    )
-                    if b64_img:
-                        return base64.b64decode(b64_img)
-                    last_error = RuntimeError(f"NVIDIA NIM sin imagen: {str(data)[:220]}")
-                else:
-                    last_error = RuntimeError(
-                        f"NVIDIA NIM {endpoint.split('/')[-1]} ({response.status_code}): {response.text[:240]}"
-                    )
-                    if response.status_code in (401, 403, 404):
-                        break
-                    if response.status_code in (429, 500, 502, 503, 504):
-                        time.sleep(8 * (attempt + 1))
-                        continue
-                    break
-            except requests.RequestException as exc:
-                last_error = exc
-                time.sleep(6)
-
-    raise RuntimeError(f"NVIDIA NIM falló: {last_error}")
-
-
 def _generate_with_pollinations(styled_prompt: str, seed: int) -> bytes:
-    """Emergency zero-quota fallback using Pollinations FLUX endpoint."""
+    """
+    Free fallback using Pollinations FLUX endpoint.
+    Respects the 1-image-per-45s IP rate limit automatically so it never fails on 402/429.
+    """
     encoded = quote(styled_prompt)
     url = (
         f"https://image.pollinations.ai/prompt/{encoded}"
         f"?width=768&height=1344&model=flux&seed={seed}&nologo=true&enhance=false"
     )
     last_error: Optional[Exception] = None
-    for attempt in range(3):
+    for attempt in range(5):
         try:
-            response = requests.get(url, timeout=150)
+            response = requests.get(url, timeout=180)
             if response.status_code == 200 and len(response.content) > 5000:
-                return response.content
-            last_error = RuntimeError(f"Pollinations ({response.status_code}): {response.text[:180]}")
+                ctype = response.headers.get("content-type", "")
+                if "image" in ctype or response.content[:4] in (b"\x89PNG", b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xe1", b"RIFF"):
+                    return response.content
+
+            err_body = response.text[:240]
+            last_error = RuntimeError(f"Pollinations ({response.status_code}): {err_body}")
+
+            # Parse "Retry after 28s" or wait 46s for the free IP cooldown
+            match = re.search(r"Retry after\s+(\d+)s", err_body, re.IGNORECASE)
+            wait_s = (int(match.group(1)) + 3) if match else 46
+            print(f"[image_generator] Pollinations rate limit, esperando {wait_s}s para generar siguiente imagen...")
+            time.sleep(wait_s)
+            continue
         except requests.RequestException as exc:
             last_error = exc
-        time.sleep(5 * (attempt + 1))
+            time.sleep(15)
 
     raise RuntimeError(f"Pollinations falló: {last_error}")
 
@@ -235,53 +187,38 @@ def _build_providers() -> list[dict]:
     """Assemble ordered list of configured high-quality image providers."""
     providers: list[dict] = []
 
-    cf_id_1 = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
-    cf_tok_1 = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
-    if cf_id_1 and cf_tok_1:
-        providers.append(
-            {
-                "name": "Cloudflare #1 (FLUX.2-dev)",
-                "type": "cloudflare",
-                "account_id": cf_id_1,
-                "api_token": cf_tok_1,
-            }
-        )
-
-    cf_id_2 = os.environ.get("CLOUDFLARE_ACCOUNT_ID_2", "").strip()
-    cf_tok_2 = os.environ.get("CLOUDFLARE_API_TOKEN_2", "").strip()
-    if cf_id_2 and cf_tok_2:
-        providers.append(
-            {
-                "name": "Cloudflare #2 (FLUX.2-dev)",
-                "type": "cloudflare",
-                "account_id": cf_id_2,
-                "api_token": cf_tok_2,
-            }
-        )
+    cf_slots = (
+        ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN", "Cloudflare #1 (FLUX.2-dev)"),
+        ("CLOUDFLARE_ACCOUNT_ID_2", "CLOUDFLARE_API_TOKEN_2", "Cloudflare #2 (FLUX.2-dev)"),
+        ("CLOUDFLARE_ACCOUNT_ID_3", "CLOUDFLARE_API_TOKEN_3", "Cloudflare #3 (FLUX.2-dev)"),
+        ("CLOUDFLARE_ACCOUNT_ID_4", "CLOUDFLARE_API_TOKEN_4", "Cloudflare #4 (FLUX.2-dev)"),
+    )
+    for id_env, tok_env, label in cf_slots:
+        cf_id = os.environ.get(id_env, "").strip()
+        cf_tok = os.environ.get(tok_env, "").strip()
+        if cf_id and cf_tok:
+            providers.append(
+                {
+                    "name": label,
+                    "type": "cloudflare",
+                    "account_id": cf_id,
+                    "api_token": cf_tok,
+                }
+            )
 
     hf_token = os.environ.get("HF_TOKEN", "").strip()
     if hf_token:
         providers.append(
             {
-                "name": "Hugging Face (FLUX.1-dev/schnell)",
+                "name": "Hugging Face (FLUX.1-dev)",
                 "type": "huggingface",
                 "api_key": hf_token,
             }
         )
 
-    nvidia_key = os.environ.get("NVIDIA_API_KEY", "").strip()
-    if nvidia_key:
-        providers.append(
-            {
-                "name": "NVIDIA NIM (FLUX.1)",
-                "type": "nvidia",
-                "api_key": nvidia_key,
-            }
-        )
-
     providers.append(
         {
-            "name": "Pollinations (FLUX fallback)",
+            "name": "Pollinations (FLUX gratuito)",
             "type": "pollinations",
         }
     )
@@ -315,7 +252,13 @@ def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
             provider = providers[active_idx]
             try:
                 if step > 1:
-                    time.sleep(2.0 if provider["type"] in ("nvidia", "huggingface") else 1.2)
+                    if provider["type"] == "pollinations":
+                        time.sleep(46.0)
+                    elif provider["type"] == "huggingface":
+                        time.sleep(2.0)
+                    else:
+                        time.sleep(1.2)
+
                 print(f"[image_generator] Generando {img_key}/{len(prompt_keys)} con {provider['name']}...")
                 if provider["type"] == "cloudflare":
                     image_bytes = _generate_with_flux2_curl(
@@ -328,12 +271,6 @@ def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
                     image_bytes = _generate_with_huggingface(
                         styled_prompt,
                         hf_token=provider["api_key"],
-                        seed=video_seed,
-                    )
-                elif provider["type"] == "nvidia":
-                    image_bytes = _generate_with_nvidia_nim(
-                        styled_prompt,
-                        api_key=provider["api_key"],
                         seed=video_seed,
                     )
                 else:
