@@ -1,4 +1,4 @@
-import argparse
+﻿import argparse
 import json
 import os
 import sys
@@ -8,6 +8,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from src.analytics_learner import record_published_short, refresh_analytics_insights
 from src.image_generator import generate_all_images
 from src.topic_generator import generate_daily_plan
 from src.video_composer import compose_short
@@ -85,7 +86,11 @@ def _run_auto_mode(
     output_override: Optional[str] = None,
     privacy: str = "public",
 ) -> str:
-    """Run full autonomous daily pipeline: plan -> 7 images -> render -> optional YouTube upload."""
+    """Run full autonomous daily pipeline: analytics -> plan -> 10 images -> render -> YouTube upload."""
+    if _has_youtube_credentials():
+        print("[main] Revisando rendimiento de Shorts anteriores en YouTube Analytics...")
+        refresh_analytics_insights()
+
     print("[main] Modo autónomo: generando plan diario con Gemini...")
     plan = generate_daily_plan(history_file=history_file)
     slug = plan["slug"]
@@ -109,13 +114,14 @@ def _run_auto_mode(
     if _has_youtube_credentials():
         print("[main] Credenciales de YouTube detectadas. Subiendo Short...")
         title, description, tags = _extract_yt_metadata(plan)
-        upload_short(
+        video_id = upload_short(
             video_path=output_path,
             title=title,
             description=description,
             tags=tags,
             privacy=privacy,
         )
+        record_published_short(video_id=video_id, plan=plan, youtube_title=title)
     else:
         print(
             "[main] Variables YT_REFRESH_TOKEN / YT_CLIENT_ID / YT_CLIENT_SECRET no definidas; "

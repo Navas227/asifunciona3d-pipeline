@@ -1,4 +1,4 @@
-name: Renderizar Short 3D
+﻿name: Renderizar Short 3D
 
 on:
   schedule:
@@ -58,12 +58,12 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          for file in historial.json data/topics_history.json; do
+          for file in historial.json data/topics_history.json data/published_shorts.json data/analytics_insights.json; do
             if [ -f "$file" ]; then
               git add "$file"
             fi
           done
-          git diff --staged --quiet || (git commit -m "chore: actualizar historial de Shorts" && git push)
+          git diff --staged --quiet || (git commit -m "chore: actualizar historial y analíticas de Shorts" && git push)
 
       - name: Subir vídeo MP4 resultante
         uses: actions/upload-artifact@v4

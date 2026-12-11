@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+﻿from datetime import datetime, timezone
 import json
 import os
 import re
@@ -8,6 +8,8 @@ from typing import Optional
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
+
+from src.analytics_learner import format_insights_for_prompt
 
 
 class SceneSpec(BaseModel):
@@ -149,6 +151,7 @@ def generate_daily_plan(
     client = genai.Client(api_key=key, http_options={"api_version": "v1beta"})
     past_topics = _load_history(resolved_history)
     avoid_str = ", ".join(past_topics[-40:]) if past_topics else "ninguno todavía"
+    analytics_block = format_insights_for_prompt()
 
     task_line = (
         f"Tema obligatorio para hoy: {forced_topic}.\n"
@@ -156,7 +159,8 @@ def generate_daily_plan(
         else "Inventa un tema nuevo de ingeniería extrema, balística, relojería, aeronáutica o mecánica compacta con enorme impacto visual.\n"
     )
     full_prompt = (
-        f"{SYSTEM_PROMPT}\n\n"
+        f"{SYSTEM_PROMPT}\n"
+        f"{analytics_block}\n"
         f"Fecha actual: {datetime.now(timezone.utc).strftime('%Y-%m-%d')}.\n"
         f"Temas ya publicados (NO repetir): {avoid_str}.\n"
         f"{task_line}"
