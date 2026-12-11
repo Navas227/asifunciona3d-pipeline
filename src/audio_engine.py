@@ -9,7 +9,7 @@ from scipy import signal
 from scipy.io import wavfile
 
 VOICE_NAME = "es-ES-AlvaroNeural"
-VOICE_RATE = "+12%"
+VOICE_RATE = "+15%"
 SAMPLE_RATE = 44100
 
 
@@ -33,7 +33,7 @@ async def _synthesize_edge_tts_async(
                 dur_s = chunk["duration"] / 10_000_000.0
                 word_timings.append(
                     {
-                        "word": chunk["text"],
+                        "word": str(chunk["text"]).strip(),
                         "start": start_s,
                         "end": start_s + max(dur_s, 0.05),
                     }
@@ -43,19 +43,75 @@ async def _synthesize_edge_tts_async(
 
 
 def _fallback_word_timings(text: str, duration: float) -> list[dict]:
-    """Distribute words evenly over duration if WordBoundary metadata is absent."""
+    """Distribute words proportionally by character weight if WordBoundary metadata is absent."""
     words = [w for w in text.strip().split() if w]
     if not words or duration <= 0:
         return []
-    step = duration / len(words)
-    return [
-        {
-            "word": word,
-            "start": idx * step,
-            "end": (idx + 1) * step,
-        }
-        for idx, word in enumerate(words)
-    ]
+    weights = [max(len(w), 2) for w in words]
+    total_w = float(sum(weights))
+    cursor = 0.0
+    timings: list[dict] = []
+    for word, w in zip(words, weights):
+        seg = duration * (w / total_w)
+        timings.append({"word": word, "start": cursor, "end": cursor + seg})
+        cursor += seg
+    return timings
+
+
+def _trim_silence_and_sync(
+    mp3_path: str,
+    word_timings: list[dict],
+    pad_start_s: float = 0.02,
+    pad_end_s: float = 0.04,
+) -> tuple[str, list[dict], float]:
+    """
+    Trim leading and trailing silence from TTS audio and shift word_timings by the exact
+    trimmed head offset so subtitles stay locked to speech with zero dead air.
+    """
+    wav_path = os.path.splitext(mp3_path)[0] + "_trimmed.wav"
+    clip = AudioFileClip(mp3_path)
+    try:
+        raw_dur = float(clip.duration or 0.0)
+        samples = clip.to_soundarray(fps=SAMPLE_RATE)
+    finally:
+        clip.close()
+
+    if samples.size == 0 or raw_dur <= 0.05:
+        return mp3_path, word_timings, raw_dur
+
+    mono = np.mean(np.abs(samples), axis=1) if samples.ndim > 1 else np.abs(samples)
+    peak = float(np.max(mono)) or 1.0
+    thresh = peak * 0.018
+
+    active_indices = np.where(mono > thresh)[0]
+    if active_indices.size == 0:
+        return mp3_path, word_timings, raw_dur
+
+    start_idx = max(0, int(active_indices[0]) - int(pad_start_s * SAMPLE_RATE))
+    end_idx = min(len(samples), int(active_indices[-1]) + int(pad_end_s * SAMPLE_RATE))
+    if end_idx <= start_idx + int(0.15 * SAMPLE_RATE):
+        return mp3_path, word_timings, raw_dur
+
+    trimmed_samples = samples[start_idx:end_idx].astype(np.float32)
+    head_cut_s = start_idx / float(SAMPLE_RATE)
+    new_dur = len(trimmed_samples) / float(SAMPLE_RATE)
+
+    save_wav(trimmed_samples, wav_path, sr=SAMPLE_RATE)
+
+    synced_timings: list[dict] = []
+    for item in word_timings:
+        w_start = max(0.0, item["start"] - head_cut_s)
+        w_end = min(new_dur, max(w_start + 0.05, item["end"] - head_cut_s))
+        if w_start < new_dur:
+            synced_timings.append(
+                {
+                    "word": item["word"],
+                    "start": w_start,
+                    "end": w_end,
+                }
+            )
+
+    return wav_path, synced_timings, new_dur
 
 
 def synthesize_narration(
@@ -65,10 +121,11 @@ def synthesize_narration(
     rate: str = VOICE_RATE,
 ) -> tuple[str, list[dict], float]:
     """
-    Generate Spanish narration MP3 with edge-tts and return (path, word_timings, duration_s).
+    Generate Spanish narration with edge-tts, trim dead silence at both ends,
+    and return (trimmed_audio_path, synced_word_timings, trimmed_duration_s).
     """
     os.makedirs(os.path.dirname(os.path.abspath(out_mp3_path)), exist_ok=True)
-    clean_text = text.strip()
+    clean_text = " ".join(text.strip().split())
     if not clean_text:
         raise ValueError("El texto de narración está vacío.")
 
@@ -78,14 +135,14 @@ def synthesize_narration(
 
     clip = AudioFileClip(out_mp3_path)
     try:
-        duration = float(clip.duration or 0.0)
+        raw_duration = float(clip.duration or 0.0)
     finally:
         clip.close()
 
     if not word_timings:
-        word_timings = _fallback_word_timings(clean_text, duration)
+        word_timings = _fallback_word_timings(clean_text, raw_duration)
 
-    return out_mp3_path, word_timings, duration
+    return _trim_silence_and_sync(out_mp3_path, word_timings)
 
 
 def _to_stereo(mono: np.ndarray, pan: float = 0.0) -> np.ndarray:
@@ -107,7 +164,6 @@ def synth_clack(
     t = np.linspace(0.0, duration, n_samples, endpoint=False)
     rng = np.random.default_rng(seed)
 
-    # Inharmonic metallic modes with rapid decay
     modes = (
         (920.0, 42.0, 0.45),
         (1680.0, 58.0, 0.35),
@@ -118,10 +174,8 @@ def synth_clack(
     for freq, decay, amp in modes:
         body += amp * np.sin(2.0 * np.pi * freq * t) * np.exp(-decay * t)
 
-    # Low punch thud
     thud = 0.45 * np.sin(2.0 * np.pi * 155.0 * t * np.exp(-14.0 * t)) * np.exp(-32.0 * t)
 
-    # Short metallic transient burst
     noise = rng.standard_normal(n_samples)
     sos = signal.butter(3, [1200.0, 7500.0], btype="bandpass", fs=sr, output="sos")
     transient = signal.sosfilt(sos, noise) * np.exp(-95.0 * t) * 0.6
@@ -137,7 +191,7 @@ def synth_clack(
 
 
 def synth_whoosh(
-    duration: float = 0.48,
+    duration: float = 0.42,
     sr: int = SAMPLE_RATE,
     seed: Optional[int] = 101,
 ) -> np.ndarray:
@@ -217,14 +271,14 @@ def synth_ambient_drone(
 
     mono = sub + detuned + fifth + octave + rumble
 
-    fade_s = min(0.6, duration * 0.2)
+    fade_s = min(0.45, duration * 0.15)
     fade_n = max(int(fade_s * sr), 1)
     if fade_n * 2 < n_samples:
         mono[:fade_n] *= np.linspace(0.0, 1.0, fade_n)
         mono[-fade_n:] *= np.linspace(1.0, 0.0, fade_n)
 
     peak = np.max(np.abs(mono)) or 1.0
-    mono = (mono / peak) * 0.22
+    mono = (mono / peak) * 0.24
     return _to_stereo(mono)
 
 
