@@ -2,6 +2,7 @@ import math
 import os
 import tempfile
 from typing import Optional
+import wave
 
 from PIL import Image, ImageEnhance, ImageOps
 
@@ -39,6 +40,7 @@ LOOP_CROSSFADE_S = 0.35
 LOOP_MARGIN_S = 0.02
 CUT_TRANSITION_S = 0.20
 HOOK_PUNCH_S = 0.34
+SFX_DIR = "assets/sfx"
 
 
 def _resolve_image_path(
@@ -111,6 +113,78 @@ def _overlay_with_alpha(base_rgba: Image.Image, overlay_rgba: Image.Image, opaci
     alpha_band = faded.getchannel("A").point(lambda a: int(a * opacity))
     faded.putalpha(alpha_band)
     base_rgba.alpha_composite(faded)
+
+
+def _load_wav_mono(path: str, target_sr: int = SAMPLE_RATE) -> Optional[np.ndarray]:
+    """Carga un .wav mono/estéreo desde assets/sfx/ y lo ajusta a SAMPLE_RATE."""
+    if not os.path.exists(path):
+        return None
+    try:
+        with wave.open(path, "rb") as wf:
+            channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            sr = wf.getframerate()
+            raw = wf.readframes(wf.getnframes())
+
+        if sampwidth == 2:
+            data = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sampwidth == 4:
+            data = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+        else:
+            return None
+
+        if channels > 1:
+            data = data.reshape(-1, channels).mean(axis=1)
+
+        if sr != target_sr and data.size > 1:
+            new_len = int(round(data.size * (target_sr / sr)))
+            data = np.interp(
+                np.linspace(0.0, data.size - 1, new_len),
+                np.arange(data.size),
+                data,
+            ).astype(np.float32)
+
+        return data
+    except Exception:
+        return None
+
+
+def _build_sfx_library(sfx_dir: str = SFX_DIR) -> dict[str, np.ndarray]:
+    """Carga los .wav de assets/sfx/ con respaldo procedural si alguno no existe."""
+    try:
+        from src.sfx_generator import ensure_sfx_assets
+        ensure_sfx_assets(sfx_dir)
+    except Exception:
+        pass
+
+    whoosh = _load_wav_mono(os.path.join(sfx_dir, "whoosh.wav"))
+    if whoosh is None:
+        whoosh = synth_whoosh(sr=SAMPLE_RATE)
+
+    clack = _load_wav_mono(os.path.join(sfx_dir, "click.wav"))
+    if clack is None:
+        clack = synth_clack(sr=SAMPLE_RATE)
+
+    impact = _load_wav_mono(os.path.join(sfx_dir, "impact.wav"))
+    if impact is None:
+        # Subgrave de respaldo derivado de clack si no existiera impact.wav
+        t = np.linspace(0, 0.45, int(SAMPLE_RATE * 0.45), endpoint=False)
+        freq = 115.0 * np.exp(-9.0 * t) + 35.0
+        impact = np.tanh(1.6 * np.sin(2 * np.pi * np.cumsum(freq) / SAMPLE_RATE)) * np.exp(-6.5 * t)
+
+    riser = _load_wav_mono(os.path.join(sfx_dir, "riser.wav"))
+    if riser is None:
+        t = np.linspace(0, 0.85, int(SAMPLE_RATE * 0.85), endpoint=False)
+        freq = 140.0 + 480.0 * (t / 0.85) ** 2
+        riser = np.sin(2 * np.pi * np.cumsum(freq) / SAMPLE_RATE) * ((t / 0.85) ** 2.2)
+
+    return {
+        "whoosh": whoosh,
+        "clack": clack,
+        "impact": impact,
+        "riser": riser,
+        "hiss": synth_hiss(sr=SAMPLE_RATE),
+    }
 
 
 def _mix_sfx_into_bed(bed: np.ndarray, sfx: np.ndarray, start_s: float, gain: float = 1.0) -> None:
@@ -212,20 +286,36 @@ def compose_short(
 
             zoom_start, zoom_end, shake_amp, shake_dur, is_punch = _resolve_motion_profile(scene, idx)
             motion_mode = str(scene.get("motion", "zoom_in")).strip().lower()
+            pointer_text = (scene.get("pointer_label") or "").strip()
+            badge_text = (scene.get("badge") or "").strip()
 
+            # Sincronización SFX con el HUD y las transiciones estilo Zack D. Films
             if idx == 0:
-                sfx_events.append(("whoosh", 0.0, 0.68))
-                sfx_events.append(("clack", 0.12, 0.62))
+                # Enganche inicial (0.0s - 0.35s): whoosh metálico + impacto grave + clic HUD
+                sfx_events.append(("whoosh", 0.0, 0.72))
+                sfx_events.append(("impact", 0.04, 0.65))
+                if pointer_text or badge_text:
+                    sfx_events.append(("clack", 0.18, 0.55))
             else:
-                sfx_events.append(("whoosh", max(0.0, current_time - 0.12), 0.56))
+                # Whoosh rápido al entrar cada nuevo plano
+                sfx_events.append(("whoosh", max(0.0, current_time - 0.12), 0.52))
 
             if shake_amp > 0:
-                sfx_events.append(("clack", current_time + 0.02, 0.85))
-            elif idx > 0:
-                sfx_events.append(("clack", current_time + 0.03, 0.38))
+                # Impacto subgrave sincronizado con la sacudida de cámara
+                sfx_events.append(("impact", current_time + 0.02, 0.82))
+
+            if pointer_text:
+                # Clic mecánico exacto cuando se despliega el pointer_label en pantalla
+                sfx_events.append(("clack", current_time + 0.16, 0.58))
+            elif badge_text and idx > 0:
+                sfx_events.append(("clack", current_time + 0.10, 0.42))
+
+            if is_last and scene_dur > 1.1:
+                # Riser ascendente previo al cierre en bucle
+                sfx_events.append(("riser", max(0.0, current_time + scene_dur - 0.95), 0.34))
 
             if scene.get("particles") in ("rise", "sparks"):
-                sfx_events.append(("hiss", current_time + 0.14, 0.38))
+                sfx_events.append(("hiss", current_time + 0.14, 0.36))
 
             raw_fx = int(scene.get("focus_x", 540))
             raw_fy = int(scene.get("focus_y", 900))
@@ -236,7 +326,7 @@ def compose_short(
 
             accent = scene.get("accent", "cyan")
             particles_mode = scene.get("particles", "none")
-            show_ring = (idx > 0 and not is_last) or bool(scene.get("pointer_label"))
+            show_ring = (idx > 0 and not is_last) or bool(pointer_text)
 
             subtitle_chunks = group_word_chunks(word_timings, max_words_per_chunk=2)
 
@@ -257,8 +347,8 @@ def compose_short(
                 punch_entry: bool = is_punch,
                 sc_title: str = scene.get("title", ""),
                 sc_kicker: str = scene.get("kicker", ""),
-                sc_badge: str = scene.get("badge", ""),
-                sc_pointer: str = scene.get("pointer_label", ""),
+                sc_badge: str = badge_text,
+                sc_pointer: str = pointer_text,
                 f_xy: tuple[int, int] = focus_xy,
                 acc: str = accent,
                 p_mode: str = particles_mode,
@@ -341,16 +431,10 @@ def compose_short(
         total_duration = current_time
 
         audio_bed = synth_ambient_drone(total_duration, sr=SAMPLE_RATE) * 0.44
-        clack_wave = synth_clack(sr=SAMPLE_RATE)
-        whoosh_wave = synth_whoosh(sr=SAMPLE_RATE)
-        hiss_wave = synth_hiss(sr=SAMPLE_RATE)
-        sfx_lookup = {
-            "clack": clack_wave,
-            "whoosh": whoosh_wave,
-            "hiss": hiss_wave,
-        }
+        sfx_lookup = _build_sfx_library(SFX_DIR)
         for sfx_kind, start_s, gain in sfx_events:
-            _mix_sfx_into_bed(audio_bed, sfx_lookup[sfx_kind], start_s, gain=gain)
+            if sfx_kind in sfx_lookup:
+                _mix_sfx_into_bed(audio_bed, sfx_lookup[sfx_kind], start_s, gain=gain)
 
         audio_bed = np.tanh(audio_bed)
         bed_wav_path = save_wav(audio_bed, os.path.join(tmp_dir, "sfx_drone_bed.wav"), sr=SAMPLE_RATE)
