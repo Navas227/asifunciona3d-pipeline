@@ -1,6 +1,3 @@
-git pull origin main
-
-@'
 import base64
 from io import BytesIO
 import json
