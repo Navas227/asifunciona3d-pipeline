@@ -1,4 +1,4 @@
-﻿import argparse
+import argparse
 import json
 import os
 import sys
@@ -10,6 +10,7 @@ if PROJECT_ROOT not in sys.path:
 
 from src.analytics_learner import record_published_short, refresh_analytics_insights
 from src.image_generator import generate_all_images
+from src.multi_agent_director import audit_and_fix_images, refine_plan_with_groq_critic
 from src.topic_generator import generate_daily_plan
 from src.video_composer import compose_short
 from src.youtube_uploader import upload_short
@@ -86,13 +87,16 @@ def _run_auto_mode(
     output_override: Optional[str] = None,
     privacy: str = "public",
 ) -> str:
-    """Run full autonomous daily pipeline: analytics -> plan -> 10 images -> render -> YouTube upload."""
+    """Run full autonomous multi-agent pipeline: analytics -> plan -> critic -> images -> vision QA -> render -> YouTube."""
     if _has_youtube_credentials():
         print("[main] Revisando rendimiento de Shorts anteriores en YouTube Analytics...")
         refresh_analytics_insights()
 
-    print("[main] Modo autónomo: generando plan diario con Gemini...")
+    print("[main] Modo autónomo: generando plan diario con IA #1 (Gemini)...")
     plan = generate_daily_plan(history_file=history_file)
+
+    # IA #2: Crítico de retención y ritmo (Groq Llama 3.3 70B)
+    plan = refine_plan_with_groq_critic(plan)
     slug = plan["slug"]
 
     work_dir = os.path.join("output", slug)
@@ -102,9 +106,12 @@ def _run_auto_mode(
     plan_path = os.path.join(work_dir, "plan.json")
     with open(plan_path, "w", encoding="utf-8") as f:
         json.dump(plan, f, indent=2, ensure_ascii=False)
-    print(f"[main] Plan guardado en: {plan_path}")
+    print(f"[main] Plan auditado guardado en: {plan_path}")
 
     image_paths = generate_all_images(plan, out_dir=images_dir)
+
+    # IA #3: Inspector Visual Multimodal (Gemini Vision) antes de renderizar
+    image_paths = audit_and_fix_images(plan, image_paths=image_paths, out_dir=images_dir)
 
     output_path = output_override or os.path.join("output", f"{slug}.mp4")
     print(f"[main] Componiendo video en: {output_path}")
