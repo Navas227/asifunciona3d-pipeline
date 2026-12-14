@@ -229,4 +229,57 @@ def audit_and_fix_images(
         to_fix = [
             k.lower()
             for k, sc in scores.items()
-            if isinstance(sc, (int, float)) and sc < min_score and
+            if isinstance(sc, (int, float)) and sc < min_score and k.lower() in image_paths
+        ]
+
+        if not to_fix:
+            print(f"[multi_agent] Auditoría visual superada: todas las imágenes >= {min_score}/10.")
+            return image_paths
+
+        print(f"[multi_agent] Regenerando {len(to_fix)} imagen(es) defectuosa(s): {to_fix} | Motivos: {reasons}")
+        cf_providers, _ = _build_providers()
+        prompt_keys = sorted(
+            [k for k in plan.keys() if k.startswith("prompt_img_")],
+            key=lambda k: int(k.split("_")[-1]),
+        )
+        visual_anchor = _build_visual_anchor(plan, prompt_keys)
+        base_seed = abs(hash(plan.get("slug", "asifunciona3d"))) % 100000
+
+        for idx_fix, img_key in enumerate(to_fix):
+            step = int(re.sub(r"\D", "", img_key))
+            p_key = f"prompt_img_{step}"
+            if p_key not in plan:
+                continue
+
+            styled_prompt = _enrich_prompt(plan[p_key], visual_anchor, step, len(prompt_keys))
+            alt_seed = (base_seed + 7919 * (idx_fix + 1)) % 100000
+            out_path = image_paths[img_key]
+            new_bytes: Optional[bytes] = None
+
+            if cf_providers:
+                provider = cf_providers[(step + idx_fix) % len(cf_providers)]
+                try:
+                    print(f"[multi_agent] Regenerando {img_key} con {provider['name']} (seed={alt_seed})...")
+                    new_bytes = _generate_with_flux2_curl(
+                        styled_prompt,
+                        account_id=provider["account_id"],
+                        api_token=provider["api_token"],
+                        seed=alt_seed,
+                    )
+                except Exception as exc:
+                    print(f"[multi_agent] Falló regeneración CF en {img_key}: {exc}")
+
+            if new_bytes is None:
+                try:
+                    new_bytes = _generate_with_pollinations(styled_prompt, seed=alt_seed)
+                except Exception as exc:
+                    print(f"[multi_agent] Falló respaldo Pollinations en {img_key}: {exc}")
+
+            if new_bytes:
+                _save_vertical_png(new_bytes, out_path)
+                print(f"[multi_agent] {img_key} reemplazada con éxito tras auditoría visual.")
+
+    except Exception as exc:
+        print(f"[multi_agent] Error en inspector visual ({exc}); se usan las imágenes generadas.")
+
+    return image_paths
