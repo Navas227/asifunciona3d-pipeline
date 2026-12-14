@@ -167,7 +167,6 @@ def _build_sfx_library(sfx_dir: str = SFX_DIR) -> dict[str, np.ndarray]:
 
     impact = _load_wav_mono(os.path.join(sfx_dir, "impact.wav"))
     if impact is None:
-        # Subgrave de respaldo derivado de clack si no existiera impact.wav
         t = np.linspace(0, 0.45, int(SAMPLE_RATE * 0.45), endpoint=False)
         freq = 115.0 * np.exp(-9.0 * t) + 35.0
         impact = np.tanh(1.6 * np.sin(2 * np.pi * np.cumsum(freq) / SAMPLE_RATE)) * np.exp(-6.5 * t)
@@ -194,7 +193,12 @@ def _mix_sfx_into_bed(bed: np.ndarray, sfx: np.ndarray, start_s: float, gain: fl
     available = min(len(sfx), len(bed) - start_idx)
     if available <= 0:
         return
-    bed[start_idx : start_idx + available] += sfx[:available] * gain
+    chunk = sfx[:available] * gain
+    if bed.ndim == 2 and chunk.ndim == 1:
+        chunk = np.column_stack((chunk, chunk))
+    elif bed.ndim == 1 and chunk.ndim == 2:
+        chunk = chunk.mean(axis=1)
+    bed[start_idx : start_idx + available] += chunk
 
 
 def _fallback_timings_from_subtitle(subtitle: str, duration: float) -> list[dict]:
@@ -291,27 +295,22 @@ def compose_short(
 
             # Sincronización SFX con el HUD y las transiciones estilo Zack D. Films
             if idx == 0:
-                # Enganche inicial (0.0s - 0.35s): whoosh metálico + impacto grave + clic HUD
                 sfx_events.append(("whoosh", 0.0, 0.72))
                 sfx_events.append(("impact", 0.04, 0.65))
                 if pointer_text or badge_text:
                     sfx_events.append(("clack", 0.18, 0.55))
             else:
-                # Whoosh rápido al entrar cada nuevo plano
                 sfx_events.append(("whoosh", max(0.0, current_time - 0.12), 0.52))
 
             if shake_amp > 0:
-                # Impacto subgrave sincronizado con la sacudida de cámara
                 sfx_events.append(("impact", current_time + 0.02, 0.82))
 
             if pointer_text:
-                # Clic mecánico exacto cuando se despliega el pointer_label en pantalla
                 sfx_events.append(("clack", current_time + 0.16, 0.58))
             elif badge_text and idx > 0:
                 sfx_events.append(("clack", current_time + 0.10, 0.42))
 
             if is_last and scene_dur > 1.1:
-                # Riser ascendente previo al cierre en bucle
                 sfx_events.append(("riser", max(0.0, current_time + scene_dur - 0.95), 0.34))
 
             if scene.get("particles") in ("rise", "sparks"):
