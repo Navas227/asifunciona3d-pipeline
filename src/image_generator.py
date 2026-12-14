@@ -13,13 +13,20 @@ import requests
 
 TARGET_SIZE = (1080, 1920)
 CF_STEPS = 20
-CF_GUIDANCE = 4.0
+CF_GUIDANCE = 4.2
+
+CAMERA_RIG_PREFIX = (
+    "Single consistent 3D CAD studio product cutaway of the exact same industrial mechanism, "
+    "fixed locked-off 85mm macro lens, symmetrical front-elevation orthographic-style framing dead center in frame, "
+    "isolated on pure pitch-black void background (#000000), "
+)
 
 STYLE_SUFFIX = (
-    " cut in half longitudinally, 3D hyperrealistic cross-section cutaway, "
-    "symmetrical front view dead center in frame, isolated on pure pitch black background, "
-    "Octane Render, Cinema 4D, volumetric studio rim lighting, "
-    "glowing cyan and copper internal mechanical components, ultra sharp industrial design render"
+    ", longitudinal cross-section cutaway revealing internal assembly, "
+    "consistent brushed titanium housing, glowing cyan energy accents and polished copper internal coils, "
+    "Octane Render, Cinema 4D, fixed three-point volumetric studio rim lighting, "
+    "identical object scale and proportions across sequence, ultra-sharp industrial engineering visualization, "
+    "strictly no text, no letters, no numbers, no labels, no watermarks"
 )
 
 HF_FLUX_MODELS = (
@@ -28,22 +35,53 @@ HF_FLUX_MODELS = (
 )
 
 
-def _enrich_prompt(raw_prompt: str) -> str:
-    """Match the exact prompt structure that produced the clean centered cutaway."""
-    clean = " ".join(raw_prompt.strip().split())
+def _clean_fragment(text: str, max_words: int = 18) -> str:
+    """Limpia ruido de texto o cámara conflictiva manteniendo la descripción mecánica pura."""
+    clean = " ".join(text.strip().split())
     clean = re.sub(r"#[0-9A-Fa-f]{6}\b", "", clean)
     clean = re.sub(
-        r"\b(no text|no letters|no watermark|without text|vertical 9:16|unreal engine|split|table|floor|surface|car interior|steering wheel)\b",
+        r"\b(no text|no letters|no watermark|without text|vertical 9:16|unreal engine|split|"
+        r"table|floor|surface|car interior|steering wheel|close[- ]up|wide shot|zoom in|zoom out|"
+        r"top view|side view|angled view|perspective|camera)\b",
         "",
         clean,
         flags=re.IGNORECASE,
     )
     clean = re.sub(r"\s{2,}", " ", clean).strip(" ,.")
     words = clean.split()
-    if len(words) > 22:
-        clean = " ".join(words[:22]).rstrip(" ,.")
+    if len(words) > max_words:
+        clean = " ".join(words[:max_words]).rstrip(" ,.")
+    return clean
 
-    return f"{clean}{STYLE_SUFFIX}"
+
+def _build_visual_anchor(plan: dict, prompt_keys: list[str]) -> str:
+    """
+    Construye un ancla visual invariable a partir de la escena 1 (o el slug/título)
+    para que el chasis exterior y los materiales no muten entre img1 e img10.
+    """
+    explicit_anchor = (plan.get("visual_anchor") or plan.get("subject_en") or "").strip()
+    if explicit_anchor:
+        return _clean_fragment(explicit_anchor, max_words=16)
+
+    first_prompt = plan.get(prompt_keys[0], "")
+    anchor = _clean_fragment(first_prompt, max_words=14)
+    if anchor:
+        return anchor
+
+    slug_clean = plan.get("slug", "mechanical device").replace("-", " ")
+    return _clean_fragment(slug_clean, max_words=10)
+
+
+def _enrich_prompt(raw_prompt: str, visual_anchor: str, step: int, total_steps: int) -> str:
+    """Combina cámara fija + ancla invariable del objeto + detalle específico de la escena."""
+    scene_detail = _clean_fragment(raw_prompt, max_words=18)
+
+    if scene_detail.lower().startswith(visual_anchor.lower()):
+        core_subject = scene_detail
+    else:
+        core_subject = f"{visual_anchor}, focusing on internal stage {step}/{total_steps}: {scene_detail}"
+
+    return f"{CAMERA_RIG_PREFIX}{core_subject}{STYLE_SUFFIX}"
 
 
 def _save_vertical_png(image_bytes: bytes, output_path: str) -> str:
@@ -126,7 +164,7 @@ def _generate_with_huggingface(
                 "width": 768,
                 "height": 1344,
                 "num_inference_steps": 24,
-                "guidance_scale": 3.5,
+                "guidance_scale": CF_GUIDANCE,
                 "seed": seed,
             },
         }
@@ -244,15 +282,19 @@ def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
 
     image_paths: dict[str, str] = {}
     video_seed = abs(hash(plan.get("slug", "asifunciona3d"))) % 100000
+    visual_anchor = _build_visual_anchor(plan, prompt_keys)
+    total_steps = len(prompt_keys)
+
     print(
         f"[image_generator] Cuentas Cloudflare activas: {len(cf_providers)} | "
-        f"Steps: {CF_STEPS} | Guidance: {CF_GUIDANCE} | Seed: {video_seed}"
+        f"Steps: {CF_STEPS} | Guidance: {CF_GUIDANCE} | Seed fijo: {video_seed} | "
+        f"Ancla visual: '{visual_anchor}'"
     )
 
     for step, p_key in enumerate(prompt_keys, start=1):
         img_key = f"img{step}"
         out_path = os.path.join(out_dir, f"{img_key}.png")
-        styled_prompt = _enrich_prompt(plan[p_key])
+        styled_prompt = _enrich_prompt(plan[p_key], visual_anchor, step, total_steps)
         image_bytes: Optional[bytes] = None
         last_err: Optional[Exception] = None
 
@@ -267,8 +309,8 @@ def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
                     if step > 1:
                         time.sleep(1.0)
                     print(
-                        f"[image_generator] Generando {img_key}/{len(prompt_keys)} "
-                        f"con {provider['name']} (steps={CF_STEPS})..."
+                        f"[image_generator] Generando {img_key}/{total_steps} "
+                        f"con {provider['name']} (steps={CF_STEPS}, seed={video_seed})..."
                     )
                     image_bytes = _generate_with_flux2_curl(
                         styled_prompt,
@@ -291,7 +333,7 @@ def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
                 try:
                     if step > 1:
                         time.sleep(46.0 if provider["type"] == "pollinations" else 2.0)
-                    print(f"[image_generator] Generando {img_key}/{len(prompt_keys)} con {provider['name']}...")
+                    print(f"[image_generator] Generando {img_key}/{total_steps} con {provider['name']}...")
                     if provider["type"] == "huggingface":
                         image_bytes = _generate_with_huggingface(
                             styled_prompt,
@@ -303,3 +345,16 @@ def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
                             styled_prompt,
                             seed=video_seed,
                         )
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    print(f"[image_generator] {provider['name']} falló ({exc}). Saltando...")
+
+        if image_bytes is None:
+            raise RuntimeError(f"Todos los proveedores de imagen fallaron en {img_key}: {last_err}")
+
+        _save_vertical_png(image_bytes, out_path)
+        image_paths[img_key] = out_path
+        print(f"[image_generator] Guardada {img_key} en {out_path} (1080x1920)")
+
+    return image_paths
