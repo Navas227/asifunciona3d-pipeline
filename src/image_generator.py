@@ -1,3 +1,4 @@
+@'
 import base64
 from io import BytesIO
 import json
@@ -12,6 +13,8 @@ from PIL import Image, ImageOps
 import requests
 
 TARGET_SIZE = (1080, 1920)
+CF_STEPS = 20
+CF_GUIDANCE = 4.0
 
 STYLE_SUFFIX = (
     " cut in half longitudinally, 3D hyperrealistic cross-section cutaway, "
@@ -77,7 +80,9 @@ def _generate_with_flux2_curl(
         "-F",
         "height=1344",
         "-F",
-        "steps=12",
+        f"steps={CF_STEPS}",
+        "-F",
+        f"guidance={CF_GUIDANCE}",
         "-F",
         f"seed={seed}",
     ]
@@ -170,7 +175,6 @@ def _generate_with_pollinations(styled_prompt: str, seed: int) -> bytes:
             err_body = response.text[:240]
             last_error = RuntimeError(f"Pollinations ({response.status_code}): {err_body}")
 
-            # Parse "Retry after 28s" or wait 46s for the free IP cooldown
             match = re.search(r"Retry after\s+(\d+)s", err_body, re.IGNORECASE)
             wait_s = (int(match.group(1)) + 3) if match else 46
             print(f"[image_generator] Pollinations rate limit, esperando {wait_s}s para generar siguiente imagen...")
@@ -183,9 +187,10 @@ def _generate_with_pollinations(styled_prompt: str, seed: int) -> bytes:
     raise RuntimeError(f"Pollinations falló: {last_error}")
 
 
-def _build_providers() -> list[dict]:
-    """Assemble ordered list of configured high-quality image providers."""
-    providers: list[dict] = []
+def _build_providers() -> tuple[list[dict], list[dict]]:
+    """Separate Cloudflare accounts (for round-robin balancing) from fallback providers."""
+    cf_providers: list[dict] = []
+    fallbacks: list[dict] = []
 
     cf_slots = (
         ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN", "Cloudflare #1 (FLUX.2-dev)"),
@@ -197,7 +202,7 @@ def _build_providers() -> list[dict]:
         cf_id = os.environ.get(id_env, "").strip()
         cf_tok = os.environ.get(tok_env, "").strip()
         if cf_id and cf_tok:
-            providers.append(
+            cf_providers.append(
                 {
                     "name": label,
                     "type": "cloudflare",
@@ -208,7 +213,7 @@ def _build_providers() -> list[dict]:
 
     hf_token = os.environ.get("HF_TOKEN", "").strip()
     if hf_token:
-        providers.append(
+        fallbacks.append(
             {
                 "name": "Hugging Face (FLUX.1-dev)",
                 "type": "huggingface",
@@ -216,19 +221,20 @@ def _build_providers() -> list[dict]:
             }
         )
 
-    providers.append(
+    fallbacks.append(
         {
             "name": "Pollinations (FLUX gratuito)",
             "type": "pollinations",
         }
     )
 
-    return providers
+    return cf_providers, fallbacks
 
 
 def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
     os.makedirs(out_dir, exist_ok=True)
-    providers = _build_providers()
+    cf_providers, fallbacks = _build_providers()
+    exhausted_cf: set[str] = set()
 
     prompt_keys = sorted(
         [k for k in plan.keys() if k.startswith("prompt_img_")],
@@ -239,7 +245,10 @@ def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
 
     image_paths: dict[str, str] = {}
     video_seed = abs(hash(plan.get("slug", "asifunciona3d"))) % 100000
-    active_idx = 0
+    print(
+        f"[image_generator] Cuentas Cloudflare activas: {len(cf_providers)} | "
+        f"Steps: {CF_STEPS} | Guidance: {CF_GUIDANCE} | Seed: {video_seed}"
+    )
 
     for step, p_key in enumerate(prompt_keys, start=1):
         img_key = f"img{step}"
@@ -248,47 +257,50 @@ def generate_all_images(plan: dict, out_dir: str) -> dict[str, str]:
         image_bytes: Optional[bytes] = None
         last_err: Optional[Exception] = None
 
-        while active_idx < len(providers):
-            provider = providers[active_idx]
-            try:
-                if step > 1:
-                    if provider["type"] == "pollinations":
-                        time.sleep(46.0)
-                    elif provider["type"] == "huggingface":
-                        time.sleep(2.0)
-                    else:
-                        time.sleep(1.2)
-
-                print(f"[image_generator] Generando {img_key}/{len(prompt_keys)} con {provider['name']}...")
-                if provider["type"] == "cloudflare":
+        # 1. Rotación Round-Robin equitativa entre las cuentas Cloudflare disponibles
+        if cf_providers:
+            n_cf = len(cf_providers)
+            ordered_cf = [cf_providers[(step - 1 + offset) % n_cf] for offset in range(n_cf)]
+            for provider in ordered_cf:
+                if provider["name"] in exhausted_cf:
+                    continue
+                try:
+                    if step > 1:
+                        time.sleep(1.0)
+                    print(
+                        f"[image_generator] Generando {img_key}/{len(prompt_keys)} "
+                        f"con {provider['name']} (steps={CF_STEPS})..."
+                    )
                     image_bytes = _generate_with_flux2_curl(
                         styled_prompt,
                         account_id=provider["account_id"],
                         api_token=provider["api_token"],
                         seed=video_seed,
                     )
-                elif provider["type"] == "huggingface":
-                    image_bytes = _generate_with_huggingface(
-                        styled_prompt,
-                        hf_token=provider["api_key"],
-                        seed=video_seed,
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    exhausted_cf.add(provider["name"])
+                    print(
+                        f"[image_generator] {provider['name']} agotado/error ({exc}). "
+                        f"Rotando a siguiente cuenta Cloudflare..."
                     )
-                else:
-                    image_bytes = _generate_with_pollinations(
-                        styled_prompt,
-                        seed=video_seed,
-                    )
-                break
-            except Exception as exc:
-                last_err = exc
-                print(f"[image_generator] {provider['name']} agotado/error ({exc}). Saltando al siguiente respaldo...")
-                active_idx += 1
 
+        # 2. Respaldos (Hugging Face -> Pollinations) solo si todas las cuentas CF se agotaron
         if image_bytes is None:
-            raise RuntimeError(f"Todos los proveedores de imagen fallaron en {img_key}: {last_err}")
-
-        _save_vertical_png(image_bytes, out_path)
-        image_paths[img_key] = out_path
-        print(f"[image_generator] Guardada {img_key} en {out_path} (1080x1920)")
-
-    return image_paths
+            for provider in fallbacks:
+                try:
+                    if step > 1:
+                        time.sleep(46.0 if provider["type"] == "pollinations" else 2.0)
+                    print(f"[image_generator] Generando {img_key}/{len(prompt_keys)} con {provider['name']}...")
+                    if provider["type"] == "huggingface":
+                        image_bytes = _generate_with_huggingface(
+                            styled_prompt,
+                            hf_token=provider["api_key"],
+                            seed=video_seed,
+                        )
+                    else:
+                        image_bytes = _generate_with_pollinations(
+                            styled_prompt,
+                            seed=video_seed,
+                        )
