@@ -18,7 +18,14 @@ from src.image_generator import (
 )
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_MODEL = "llama-3.3-70b-versatile"
+GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
+GROQ_PREFERRED_MODELS = (
+    "llama-3.3-70b-versatile",
+    "openai/gpt-oss-120b",
+    "qwen/qwen3-32b",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "llama-3.1-8b-instant",
+)
 GEMINI_VISION_MODEL = "gemini-2.5-flash"
 
 
@@ -34,9 +41,33 @@ def _extract_json_block(raw_text: str) -> dict:
     return json.loads(cleaned)
 
 
+def _get_candidate_groq_models(api_key: str) -> list[str]:
+    """Consulta /models en Groq y devuelve los modelos activos priorizados."""
+    try:
+        r = requests.get(
+            GROQ_MODELS_URL,
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=15,
+        )
+        if r.status_code == 200:
+            available = [m.get("id", "") for m in r.json().get("data", []) if m.get("id")]
+            available_set = set(available)
+            ordered = [m for m in GROQ_PREFERRED_MODELS if m in available_set]
+            for mid in sorted(available):
+                if mid not in ordered and not any(
+                    x in mid for x in ("whisper", "guard", "tts", "safeguard", "prompt")
+                ):
+                    ordered.append(mid)
+            if ordered:
+                return ordered
+    except Exception:
+        pass
+    return list(GROQ_PREFERRED_MODELS)
+
+
 def refine_plan_with_groq_critic(plan: dict) -> dict:
     """
-    IA #2 (Director de Retención - Groq Llama 3.3 70B):
+    IA #2 (Director de Retención - Groq):
     Audita y mejora el guion generado por Gemini antes de gastar neuronas de imagen.
     """
     api_key = os.environ.get("GROQ_API_KEY", "").strip()
@@ -61,48 +92,55 @@ def refine_plan_with_groq_critic(plan: dict) -> dict:
         "5. Devuelve ÚNICAMENTE el JSON completo corregido, sin texto adicional."
     )
 
-    payload = {
-        "model": GROQ_MODEL,
-        "temperature": 0.45,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": json.dumps(plan, ensure_ascii=False)},
-        ],
-    }
+    candidates = _get_candidate_groq_models(api_key)
+    for model_id in candidates[:3]:
+        payload = {
+            "model": model_id,
+            "temperature": 0.45,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": json.dumps(plan, ensure_ascii=False)},
+            ],
+        }
 
-    try:
-        print(f"[multi_agent] IA #2 ({GROQ_MODEL}) auditando y mejorando el guion...")
-        resp = requests.post(
-            GROQ_URL,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=60,
-        )
-        if resp.status_code != 200:
-            print(f"[multi_agent] Groq respondió HTTP {resp.status_code}: {resp.text[:200]}")
+        try:
+            print(f"[multi_agent] IA #2 ({model_id}) auditando y mejorando el guion...")
+            resp = requests.post(
+                GROQ_URL,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=60,
+            )
+            if resp.status_code == 404:
+                print(f"[multi_agent] Modelo {model_id} no disponible en esta cuenta; probando siguiente...")
+                continue
+            if resp.status_code != 200:
+                print(f"[multi_agent] Groq ({model_id}) respondió HTTP {resp.status_code}: {resp.text[:200]}")
+                return plan
+
+            content = resp.json()["choices"][0]["message"]["content"]
+            improved = _extract_json_block(content)
+
+            if not improved.get("scenes") or len(improved["scenes"]) != len(plan.get("scenes", [])):
+                print("[multi_agent] El plan de Groq alteró el número de escenas; se conserva el original.")
+                return plan
+
+            for k in plan:
+                if k.startswith("prompt_img_") and not improved.get(k):
+                    improved[k] = plan[k]
+
+            improved["slug"] = plan["slug"]
+            print(f"[multi_agent] Guion optimizado por Groq ({model_id}). Nuevo título: '{improved.get('youtube_title', '')}'")
+            return improved
+        except Exception as exc:
+            print(f"[multi_agent] Error en crítico Groq ({model_id}: {exc}); se continúa con el plan original.")
             return plan
 
-        content = resp.json()["choices"][0]["message"]["content"]
-        improved = _extract_json_block(content)
-
-        if not improved.get("scenes") or len(improved["scenes"]) != len(plan.get("scenes", [])):
-            print("[multi_agent] El plan de Groq alteró el número de escenas; se conserva el original.")
-            return plan
-
-        for k in plan:
-            if k.startswith("prompt_img_") and not improved.get(k):
-                improved[k] = plan[k]
-
-        improved["slug"] = plan["slug"]
-        print(f"[multi_agent] Guion optimizado por Groq. Nuevo título: '{improved.get('youtube_title', '')}'")
-        return improved
-    except Exception as exc:
-        print(f"[multi_agent] Error en crítico Groq ({exc}); se continúa con el plan original.")
-        return plan
+    return plan
 
 
 def _build_contact_sheet_b64(image_paths: dict[str, str]) -> str:
@@ -191,57 +229,4 @@ def audit_and_fix_images(
         to_fix = [
             k.lower()
             for k, sc in scores.items()
-            if isinstance(sc, (int, float)) and sc < min_score and k.lower() in image_paths
-        ]
-
-        if not to_fix:
-            print(f"[multi_agent] Auditoría visual superada: todas las imágenes >= {min_score}/10.")
-            return image_paths
-
-        print(f"[multi_agent] Regenerando {len(to_fix)} imagen(es) defectuosa(s): {to_fix} | Motivos: {reasons}")
-        cf_providers, _ = _build_providers()
-        prompt_keys = sorted(
-            [k for k in plan.keys() if k.startswith("prompt_img_")],
-            key=lambda k: int(k.split("_")[-1]),
-        )
-        visual_anchor = _build_visual_anchor(plan, prompt_keys)
-        base_seed = abs(hash(plan.get("slug", "asifunciona3d"))) % 100000
-
-        for idx_fix, img_key in enumerate(to_fix):
-            step = int(re.sub(r"\D", "", img_key))
-            p_key = f"prompt_img_{step}"
-            if p_key not in plan:
-                continue
-
-            styled_prompt = _enrich_prompt(plan[p_key], visual_anchor, step, len(prompt_keys))
-            alt_seed = (base_seed + 7919 * (idx_fix + 1)) % 100000
-            out_path = image_paths[img_key]
-            new_bytes: Optional[bytes] = None
-
-            if cf_providers:
-                provider = cf_providers[(step + idx_fix) % len(cf_providers)]
-                try:
-                    print(f"[multi_agent] Regenerando {img_key} con {provider['name']} (seed={alt_seed})...")
-                    new_bytes = _generate_with_flux2_curl(
-                        styled_prompt,
-                        account_id=provider["account_id"],
-                        api_token=provider["api_token"],
-                        seed=alt_seed,
-                    )
-                except Exception as exc:
-                    print(f"[multi_agent] Falló regeneración CF en {img_key}: {exc}")
-
-            if new_bytes is None:
-                try:
-                    new_bytes = _generate_with_pollinations(styled_prompt, seed=alt_seed)
-                except Exception as exc:
-                    print(f"[multi_agent] Falló respaldo Pollinations en {img_key}: {exc}")
-
-            if new_bytes:
-                _save_vertical_png(new_bytes, out_path)
-                print(f"[multi_agent] {img_key} reemplazada con éxito tras auditoría visual.")
-
-    except Exception as exc:
-        print(f"[multi_agent] Error en inspector visual ({exc}); se usan las imágenes generadas.")
-
-    return image_paths
+            if isinstance(sc, (int, float)) and sc < min_score and
