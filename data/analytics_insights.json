@@ -1,6 +1,6 @@
 {
-  "updated_at": "2026-12-16T08:57:50Z",
-  "analyzed_count": 9,
+  "updated_at": "2026-12-16T21:13:37Z",
+  "analyzed_count": 11,
   "top_winners": [
     {
       "video_id": "RSc0SHmpJDM",
@@ -19,50 +19,50 @@
       "topic_name": "¿Cómo FRENA un caza en 2 segundos? ✈️🔥",
       "youtube_title": "¿Cómo FRENA un caza en 2 segundos? ✈️🔥 #shorts",
       "hook_sentence": "¿Cómo detienes un avión de combate de 30 toneladas a 240 km/h en una pista de solo 150 metros sin caer al mar? Descubre la brutal ingeniería hidráulica oculta bajo la cubierta de un portaaviones (sistema MK 7): cables de acero trenzado, poleas multiplicadoras y pistones gigantes que disipan 35.000 CV de energía en calor y vapor.",
-      "views": 2940,
+      "views": 2943,
       "stayed_pct": 52.5,
       "avg_retention_pct": 92.5,
       "likes": 35,
       "shares": 3,
-      "score": 72.57
+      "score": 72.55
     },
     {
       "video_id": "hTSrji4W4gA",
       "topic_name": "Cierre de Culebra de Fusil de Asalto",
       "youtube_title": "El mecanismo mortal oculto dentro de un rifle de asalto moderno #Shorts",
       "hook_sentence": "Tres mil quinientos bares de presión golpean el cerrojo cada vez que aprietas este gatillo.",
-      "views": 1207,
-      "stayed_pct": 50.5,
-      "avg_retention_pct": 77.7,
+      "views": 1226,
+      "stayed_pct": 50.2,
+      "avg_retention_pct": 78.3,
       "likes": 24,
       "shares": 0,
-      "score": 63.92
+      "score": 64.14
     }
   ],
   "worst_performers": [
-    {
-      "video_id": "78sMGGJmmjE",
-      "topic_name": "Inyector de Combustible Piezoeléctrico",
-      "youtube_title": "Cómo inyecta combustible un motor diésel a 2.500 bares de presión 💥🔧 #Shorts",
-      "hook_sentence": "Un inyector diésel dispara combustible a dos mil quinientos bares perforando el acero si te pones delante.",
-      "views": 1074,
-      "stayed_pct": 49.7,
-      "avg_retention_pct": 60.9,
-      "likes": 21,
-      "shares": 0,
-      "score": 54.34
-    },
     {
       "video_id": "cjlYbELgE9I",
       "topic_name": "Cómo funciona el turbo de geometría variable por dentro",
       "youtube_title": "Cómo funciona el turbo de geometría variable por dentro #Shorts",
       "hook_sentence": "Descubre el interior extremo de un turbocompresor de geometría variable y cómo soporta más de mil grados de temperatura.",
-      "views": 1225,
-      "stayed_pct": 52.2,
+      "views": 1235,
+      "stayed_pct": 52.0,
       "avg_retention_pct": 57.8,
       "likes": 28,
       "shares": 6,
-      "score": 54.31
+      "score": 54.2
+    },
+    {
+      "video_id": "6q0VXQO7HKQ",
+      "topic_name": "Cierre de cerrojo de fusil de asalto",
+      "youtube_title": "Así funciona por dentro el cerrojo de un fusil de asalto a 3.000 grados #Shorts",
+      "hook_sentence": "Como resiste el cerrojo de un fusil de asalto una explosion interna a tres mil grados de temperatura.",
+      "views": 855,
+      "stayed_pct": 45.1,
+      "avg_retention_pct": 54.2,
+      "likes": 20,
+      "shares": 0,
+      "score": 49.04
     },
     {
       "video_id": "NsQeFE-9HiQ",
@@ -95,84 +95,108 @@
       "topic_name": "¿Cómo FRENA un caza en 2 segundos? ✈️🔥",
       "youtube_title": "¿Cómo FRENA un caza en 2 segundos? ✈️🔥 #shorts",
       "hook_sentence": "¿Cómo detienes un avión de combate de 30 toneladas a 240 km/h en una pista de solo 150 metros sin caer al mar? Descubre la brutal ingeniería hidráulica oculta bajo la cubierta de un portaaviones (sistema MK 7): cables de acero trenzado, poleas multiplicadoras y pistones gigantes que disipan 35.000 CV de energía en calor y vapor.",
-      "views": 2940,
+      "views": 2943,
       "stayed_pct": 52.5,
       "avg_retention_pct": 92.5,
       "likes": 35,
       "shares": 3,
-      "score": 72.57
+      "score": 72.55
     },
     {
       "video_id": "hTSrji4W4gA",
       "topic_name": "Cierre de Culebra de Fusil de Asalto",
       "youtube_title": "El mecanismo mortal oculto dentro de un rifle de asalto moderno #Shorts",
       "hook_sentence": "Tres mil quinientos bares de presión golpean el cerrojo cada vez que aprietas este gatillo.",
-      "views": 1207,
-      "stayed_pct": 50.5,
-      "avg_retention_pct": 77.7,
+      "views": 1226,
+      "stayed_pct": 50.2,
+      "avg_retention_pct": 78.3,
       "likes": 24,
       "shares": 0,
-      "score": 63.92
+      "score": 64.14
     },
     {
       "video_id": "F_jp48aFB5c",
       "topic_name": "¿Para qué sirve REALMENTE la bolita de un bote de spray? 🎨⚙️",
       "youtube_title": "¿Para qué sirve REALMENTE la bolita de un bote de spray? 🎨⚙️ #shorts",
       "hook_sentence": "El secreto de ingeniería oculto dentro de un bote de pintura en spray: separación de fases, mezcla cinética con la esfera de acero y por qué el fondo abombado evita que se bloquee el tubo de succión.",
-      "views": 2414,
+      "views": 2418,
       "stayed_pct": 49.1,
       "avg_retention_pct": 75.2,
       "likes": 51,
       "shares": 0,
-      "score": 62.08
+      "score": 62.07
+    },
+    {
+      "video_id": "5-3vY6Yrz9c",
+      "topic_name": "Mecanismo de escape coaxial de George Daniels",
+      "youtube_title": "Así funciona por dentro el mecanismo de escape coaxial de un reloj mecánico #Shorts",
+      "hook_sentence": "¿Cómo logra un reloj mecánico mantener una precisión perfecta durante meses sin una sola gota de aceite?",
+      "views": 302,
+      "stayed_pct": 40.1,
+      "avg_retention_pct": 75.2,
+      "likes": 6,
+      "shares": 0,
+      "score": 58.4
     },
     {
       "video_id": "-3x2Pqe71LM",
       "topic_name": "Turbina de gas de micromotor de aeromodelo",
       "youtube_title": "Así funciona por dentro un micromotor de turbina a 150.000 RPM ✈️🔥 #Shorts",
       "hook_sentence": "Este diminuto motor de aviación gira a ciento cincuenta mil revoluciones por minuto y puede desintegrarse si una sola pieza se desalinea.",
-      "views": 215,
-      "stayed_pct": 46.5,
-      "avg_retention_pct": 66.5,
-      "likes": 11,
+      "views": 592,
+      "stayed_pct": 48.3,
+      "avg_retention_pct": 65.3,
+      "likes": 17,
       "shares": 0,
-      "score": 57.73
-    },
-    {
-      "video_id": "VXEFj-g5hh0",
-      "topic_name": "Mecanismo Tourbillon de Relojería",
-      "youtube_title": "Así funciona por dentro un Tourbillon de 100.000 euros: la cumbre de la microingeniería #Shorts",
-      "hook_sentence": "Este diminuto corazón mecánico gira continuamente para engañar a la fuerza de la gravedad terrestre.",
-      "views": 1053,
-      "stayed_pct": 48.1,
-      "avg_retention_pct": 63.1,
-      "likes": 23,
-      "shares": 1,
-      "score": 55.12
+      "score": 56.65
     },
     {
       "video_id": "78sMGGJmmjE",
       "topic_name": "Inyector de Combustible Piezoeléctrico",
       "youtube_title": "Cómo inyecta combustible un motor diésel a 2.500 bares de presión 💥🔧 #Shorts",
       "hook_sentence": "Un inyector diésel dispara combustible a dos mil quinientos bares perforando el acero si te pones delante.",
-      "views": 1074,
-      "stayed_pct": 49.7,
-      "avg_retention_pct": 60.9,
-      "likes": 21,
+      "views": 1198,
+      "stayed_pct": 49.3,
+      "avg_retention_pct": 62.3,
+      "likes": 23,
       "shares": 0,
-      "score": 54.34
+      "score": 54.97
+    },
+    {
+      "video_id": "VXEFj-g5hh0",
+      "topic_name": "Mecanismo Tourbillon de Relojería",
+      "youtube_title": "Así funciona por dentro un Tourbillon de 100.000 euros: la cumbre de la microingeniería #Shorts",
+      "hook_sentence": "Este diminuto corazón mecánico gira continuamente para engañar a la fuerza de la gravedad terrestre.",
+      "views": 1066,
+      "stayed_pct": 48.3,
+      "avg_retention_pct": 62.4,
+      "likes": 23,
+      "shares": 1,
+      "score": 54.83
     },
     {
       "video_id": "cjlYbELgE9I",
       "topic_name": "Cómo funciona el turbo de geometría variable por dentro",
       "youtube_title": "Cómo funciona el turbo de geometría variable por dentro #Shorts",
       "hook_sentence": "Descubre el interior extremo de un turbocompresor de geometría variable y cómo soporta más de mil grados de temperatura.",
-      "views": 1225,
-      "stayed_pct": 52.2,
+      "views": 1235,
+      "stayed_pct": 52.0,
       "avg_retention_pct": 57.8,
       "likes": 28,
       "shares": 6,
-      "score": 54.31
+      "score": 54.2
+    },
+    {
+      "video_id": "6q0VXQO7HKQ",
+      "topic_name": "Cierre de cerrojo de fusil de asalto",
+      "youtube_title": "Así funciona por dentro el cerrojo de un fusil de asalto a 3.000 grados #Shorts",
+      "hook_sentence": "Como resiste el cerrojo de un fusil de asalto una explosion interna a tres mil grados de temperatura.",
+      "views": 855,
+      "stayed_pct": 45.1,
+      "avg_retention_pct": 54.2,
+      "likes": 20,
+      "shares": 0,
+      "score": 49.04
     },
     {
       "video_id": "NsQeFE-9HiQ",
